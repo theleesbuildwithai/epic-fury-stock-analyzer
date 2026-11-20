@@ -414,6 +414,38 @@ const GLOSSARY = [
   ['Verdict ledger', 'The permanent record. Every verdict scored against actual 7- and 30-day market outcomes.'],
 ]
 
+// ── Human reaction — static examples of event → historical crowd reaction ──
+const REACTION_ROWS = [
+  { event: 'Global cloud outage', reaction: 'Vendor −11%, index flat', lesson: 'Idiosyncratic — people punish the vendor, not the market', tone: 'neutral', when: 'Jul 2024' },
+  { event: 'Nationwide ground stop', reaction: 'Airlines dip <2%, recover in days', lesson: 'Inconvenience is not earnings damage', tone: 'neutral', when: 'Jan 2023' },
+  { event: 'Bomb threat, no attack', reaction: 'No measurable move', lesson: 'Fear without loss is noise', tone: 'neutral', when: 'Decades of precedent' },
+  { event: 'Invasion headline', reaction: 'Sold −2.6% intraday, closed +1.5%', lesson: 'Panic at event-day lows has been wrong', tone: 'bullish', when: 'Feb 2022' },
+  { event: 'Mega-IPO debut +25%', reaction: 'Sector tape lifted', lesson: 'Queueing to buy new paper = risk appetite', tone: 'bullish', when: 'Sep 2023' },
+  { event: 'Emergency rate cut', reaction: 'Further selling, not relief', lesson: 'Rescue moves tell people something is breaking', tone: 'bearish', when: 'Mar 2020' },
+]
+
+function HumanReactionGraphic() {
+  const toneColor = (t) => t === 'bullish' ? 'text-emerald-400' : t === 'bearish' ? 'text-rose-400' : 'text-neutral-300'
+  return (
+    <div className="rounded-lg border border-neutral-800/60 bg-neutral-900/40 p-4">
+      <div className="grid grid-cols-[1fr_1fr_1.4fr] gap-x-3 gap-y-0 text-[10px] font-mono uppercase tracking-wider text-neutral-500 pb-2 border-b border-neutral-800/60">
+        <div>Event</div><div>How people reacted</div><div>What history teaches</div>
+      </div>
+      {REACTION_ROWS.map((r) => (
+        <div key={r.event} className="grid grid-cols-[1fr_1fr_1.4fr] gap-x-3 py-2 border-b border-neutral-800/40 last:border-0 items-start">
+          <div>
+            <div className="text-[11px] text-neutral-200 font-semibold leading-snug">{r.event}</div>
+            <div className="text-[9px] text-neutral-600 font-mono mt-0.5">{r.when}</div>
+          </div>
+          <div className={`text-[11px] leading-snug ${toneColor(r.tone)}`}>{r.reaction}</div>
+          <div className="text-[11px] text-neutral-400 leading-snug">{r.lesson}</div>
+        </div>
+      ))}
+      <p className="text-[10px] text-neutral-600 mt-2">Static illustrations of historical precedents the event profiles are calibrated on. Nothing on this card is live.</p>
+    </div>
+  )
+}
+
 function GlossarySection() {
   return (
     <Section title="Glossary">
@@ -475,6 +507,27 @@ export default function About() {
               conviction, and tells you there is no edge — because accuracy means never being confidently wrong.
             </p>
             <EvidenceSplitGraphic />
+          </div>
+        </Section>
+
+        <Section title="We Price People, Not Companies">
+          <div className="space-y-3 text-sm text-neutral-300 leading-relaxed">
+            <p>
+              <span className="text-white font-semibold">The market does not react to events — it reacts to how
+              people react to events.</span> A headline has no price; the crowd reading it does. So our edge in
+              news and geopolitics is not predicting the event — it is knowing, from historical context, how
+              people have actually traded each kind of event before, and refusing to confuse fear with impact.
+            </p>
+            <p>
+              Every event the system detects — a war escalation, a cloud outage, a grounded airline fleet, a
+              bomb threat, an IPO filing — is classified against a library of historical reaction profiles:
+              what the crowd did last time, how fast it recovered, and which sectors actually transmitted the
+              shock. Events that history says are noise are treated as noise, no matter how loud the headline.
+              Events that history says are systemic get a defensive tilt before the crowd finishes reading.
+              And the tape only counts if it is fresh — stale headlines are dropped, because the market trades
+              the present, not last week.
+            </p>
+            <HumanReactionGraphic />
           </div>
         </Section>
 

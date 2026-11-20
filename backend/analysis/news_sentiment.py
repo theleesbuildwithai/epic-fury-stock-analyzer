@@ -200,6 +200,9 @@ GEO_TENSION_KEYWORDS = [
     "terrorist attack", "terrorism", "extremist", "radicalization",
     "cyber espionage", "ransomware", "infrastructure attack",
     "election interference", "propaganda", "information warfare",
+    "export controls", "export ban", "chip ban", "semiconductor ban",
+    "rare earth", "critical minerals", "drone incursion", "airspace closed",
+    "no-confidence vote", "government collapse", "snap election",
 ]
 
 GEO_HOTSPOTS = [
@@ -323,19 +326,34 @@ def _get_headline_age_hours(pub_date_str):
         return 999
 
 
+# Recency discipline: markets trade the present tape, not last week's.
+# Headlines older than the stale cutoff are dropped from scoring entirely;
+# geo/military detection only trusts headlines inside its own tighter window.
+_STALE_CUTOFF_HOURS = 48    # hard cutoff — older headlines are excluded
+_GEO_MAX_AGE_HOURS = 36     # geo risk only counts headlines newer than this
+_UNKNOWN_AGE = 999          # sentinel from _get_headline_age_hours
+
+
 def _recency_weight(hours_old):
     """
     Weight multiplier based on how recent the headline is.
-    < 1 hour: 2.0x, < 6 hours: 1.5x, < 24 hours: 1.0x, older: 0.5x
+    < 1h: 2.0x, < 6h: 1.5x, < 24h: 1.0x, < 36h: 0.5x, < 48h: 0.25x, else 0.
+    Unknown age (unparseable pubDate) counts at half weight — the feed item
+    is live so it is probably recent, but we refuse to give it full trust.
     """
+    if hours_old >= _UNKNOWN_AGE:
+        return 0.5
     if hours_old < 1:
         return 2.0
-    elif hours_old < 6:
+    if hours_old < 6:
         return 1.5
-    elif hours_old < 24:
+    if hours_old < 24:
         return 1.0
-    else:
+    if hours_old < 36:
         return 0.5
+    if hours_old < _STALE_CUTOFF_HOURS:
+        return 0.25
+    return 0.0
 
 
 def _is_macro_event(title):
@@ -442,6 +460,14 @@ def get_market_news():
         h["recency_weight"] = _recency_weight(h["age_hours"])
         # Weighted sentiment = raw sentiment * recency multiplier
         h["weighted_sentiment"] = round(h["sentiment"] * h["recency_weight"], 3)
+
+    # STALE CUTOFF — the market trades the present. Headlines with a known
+    # age past the cutoff are dropped entirely; unknown-age items survive
+    # (live feed items are probably recent) but at reduced weight above.
+    all_headlines = [
+        h for h in all_headlines
+        if h["age_hours"] >= _UNKNOWN_AGE or h["age_hours"] < _STALE_CUTOFF_HOURS
+    ]
 
     # Deduplicate by title similarity
     seen_titles = set()
@@ -698,6 +724,13 @@ def assess_geopolitical_risk():
     for h in headlines:
         title_lower = h["title"].lower()
         recency = h.get("recency_weight", 1.0)
+
+        # GEO AGE GATE — military/tension risk is only as real as the latest
+        # tape. A known age past the geo window means the event is already
+        # priced; do not let old war headlines keep risk elevated for days.
+        age = h.get("age_hours", _UNKNOWN_AGE)
+        if age < _UNKNOWN_AGE and age >= _GEO_MAX_AGE_HOURS:
+            continue
 
         # Check for ceasefire/peace FIRST (takes priority)
         ceasefire_found = False
@@ -1210,3 +1243,34 @@ def analyze_geo_impact_direction() -> dict:
         "headline_evidence": evidence,
         "should_override_default": should_override,
     }
+
+
+# ============================================================
+#  EVENT INTELLIGENCE — taxonomy + conflict registry over the live tape.
+#  Zero extra network: reuses the shared headline cache. Fail-safe neutral.
+# ============================================================
+def get_event_intelligence():
+    """Classify current headlines into event types (outages, aviation,
+    security threats, cyber, IPOs, shutdowns...) with historical reaction
+    profiles, plus the active-conflict theater read. Cached on the news TTL.
+    """
+    cache_key = "event_intel"
+    now = time.time()
+    if cache_key in _news_cache and now - _news_cache[cache_key]["time"] < _NEWS_CACHE_TTL:
+        return _news_cache[cache_key]["data"]
+
+    try:
+        from analysis.event_taxonomy import get_event_read
+        news = get_market_news()
+        headlines = news.get("headlines", []) if isinstance(news, dict) else []
+        result = get_event_read(headlines)
+        result["assessed_at"] = datetime.now().isoformat()
+        result["headlines_scanned"] = len(headlines)
+    except Exception as e:
+        logger.warning(f"event intelligence failed (neutral read used): {e}")
+        result = {"ok": True, "events": [], "theaters": [], "systemic_alert": False,
+                  "market_adjustment": 0.0, "notes": [],
+                  "assessed_at": datetime.now().isoformat(), "headlines_scanned": 0}
+
+    _news_cache[cache_key] = {"data": result, "time": now}
+    return result

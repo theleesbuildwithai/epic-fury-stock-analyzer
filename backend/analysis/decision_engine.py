@@ -225,9 +225,28 @@ def _score_fundamental(info):
 # Per-stock decision
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _event_tilt(events):
+    """Bounded tilt from event intelligence (outages, threats, IPOs...).
+
+    Each event class carries a historical reaction profile; the module caps
+    its own adjustment at ±6 and we clamp again here — belt and suspenders.
+    Returns (tilt_points, drivers[], risks[]). Fail-safe: garbage → neutral.
+    """
+    ev = _dict(events)
+    tilt = _clamp(_num(ev.get("market_adjustment"), 0.0) or 0.0, -6.0, 6.0)
+    drivers, risks = [], []
+    notes = ev.get("notes")
+    notes = [n for n in notes if isinstance(n, str)] if isinstance(notes, list) else []
+    if tilt > 0:
+        drivers.extend(notes[:2])
+    elif tilt < 0 or ev.get("systemic_alert"):
+        risks.extend(notes[:2])
+    return tilt, drivers, risks
+
+
 def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
                   geo=None, tariff=None, timing=None, earnings_days=None,
-                  price_check=None):
+                  price_check=None, events=None):
     """Combine every scanner into one autonomous verdict.
 
     All inputs optional; missing inputs score neutral (50). Returns a dict:
@@ -284,6 +303,15 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
     n_score, n_dr, n_rk = _score_news(news_sentiment, sector)
     m_score, m_dr, m_rk = _score_macro_geo(geo, tariff, sector)
     u_score, u_dr, u_rk = _score_fundamental(info)
+
+    # Event intelligence tilt — historical-reaction read of outages, security
+    # threats, IPO tape, shutdowns etc. Bounded ±6 on the macro component so
+    # it can tilt a verdict, never create one. Absent/garbage input = 0.
+    ev_tilt, ev_dr, ev_rk = _event_tilt(events)
+    if ev_tilt:
+        m_score = _clamp(m_score + ev_tilt, 0.0, 100.0)
+    m_dr = m_dr + ev_dr
+    m_rk = m_rk + ev_rk
 
     composite = (
         t_score * _W_TECHNICAL
@@ -383,7 +411,7 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
 # Site-wide market stance
 # ─────────────────────────────────────────────────────────────────────────────
 
-def market_decision(market_sentiment=None, geo=None, tariff=None):
+def market_decision(market_sentiment=None, geo=None, tariff=None, events=None):
     """Session-level stance for the whole site: RISK_ON / NEUTRAL / RISK_OFF.
 
     Pure function over already-fetched reads. Every page can render this
@@ -408,6 +436,14 @@ def market_decision(market_sentiment=None, geo=None, tariff=None):
     elif t_dir == "DE_ESCALATING":
         pts += 6
         notes.append("Trade tensions easing")
+
+    # Event intelligence — same bounded tilt the per-stock engine uses.
+    ev_tilt, _, _ = _event_tilt(events)
+    if ev_tilt:
+        pts += ev_tilt
+        ev_notes = _dict(events).get("notes")
+        if isinstance(ev_notes, list) and ev_notes and isinstance(ev_notes[0], str):
+            notes.append(ev_notes[0][:90])
 
     label = ms.get("label")
     if isinstance(label, str) and label:

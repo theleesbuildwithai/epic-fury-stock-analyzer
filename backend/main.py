@@ -5858,10 +5858,12 @@ def market_news(request: Request):
         try:
             from analysis.decision_engine import market_decision as _md
             news = dict(news)  # copy — never mutate the news cache entry
+            from analysis.news_sentiment import get_event_intelligence as _gei
             news["market_stance"] = _md(
                 market_sentiment=news.get("market_sentiment"),
                 geo=assess_geopolitical_risk(),
                 tariff=assess_tariff_risk(),
+                events=_gei(),
             )
         except Exception as _mse:
             logger.debug(f"market stance soft-fail: {_mse}")
@@ -5885,6 +5887,22 @@ def geopolitical_risk(request: Request):
     except Exception as e:
         logger.error(f"Geopolitical risk error: {e}")
         return {"risk_level": "UNKNOWN", "risk_score": 0, "error": str(e), "scanner_state": _geo_risk_state}
+
+
+@app.get("/api/event-intelligence")
+def event_intelligence(request: Request):
+    """Event taxonomy over the live tape: outages, aviation disruptions,
+    security threats, cyberattacks, IPO activity, shutdowns — each with its
+    historical market-reaction profile — plus the active-conflict theater
+    read (threat tier, transmission channels). Bounded, fail-safe."""
+    check_rate_limit(request.client.host)
+    try:
+        from analysis.news_sentiment import get_event_intelligence as _gei
+        return _gei()
+    except Exception as e:
+        logger.error(f"Event intelligence error: {e}")
+        return {"ok": True, "events": [], "theaters": [], "systemic_alert": False,
+                "market_adjustment": 0.0, "notes": [], "error": str(e)}
 
 
 @app.get("/api/geo-events")

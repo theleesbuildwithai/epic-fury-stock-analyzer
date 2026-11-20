@@ -157,6 +157,13 @@ def generate_full_report(ticker: str, period: str = "2y") -> dict:
         tariff_risk = assess_tariff_risk()
     except Exception:
         geo_risk, tariff_risk = {}, {}
+    # Event intelligence — taxonomy read of the same cached tape (outages,
+    # security threats, IPO activity, conflict theaters). Fail-safe to None.
+    try:
+        from analysis.news_sentiment import get_event_intelligence
+        event_intel = get_event_intelligence()
+    except Exception:
+        event_intel = None
 
     # Sentiment tilt: stock-specific headlines dominate, market tape seasons.
     # Bounded to [-1, 1]; the forecast model then caps the drift effect at
@@ -219,6 +226,7 @@ def generate_full_report(ticker: str, period: str = "2y") -> dict:
             tariff=tariff_risk,
             earnings_days=earnings_days,
             price_check=price_verification,
+            events=event_intel,
         )
     except Exception:
         decision = None
@@ -258,6 +266,13 @@ def generate_full_report(ticker: str, period: str = "2y") -> dict:
             "ceasefire_detected": geo_risk.get("ceasefire_detected", False),
             "tariff_direction": tariff_risk.get("tariff_direction", "QUIET"),
         },
+        "event_intelligence": ({
+            "events": (event_intel.get("events") or [])[:5],
+            "theaters": (event_intel.get("theaters") or [])[:5],
+            "systemic_alert": bool(event_intel.get("systemic_alert")),
+            "market_adjustment": event_intel.get("market_adjustment", 0.0),
+            "notes": (event_intel.get("notes") or [])[:4],
+        } if isinstance(event_intel, dict) else None),
         "forecast": forecast,
         "trend": trend,
         "risk": risk,
