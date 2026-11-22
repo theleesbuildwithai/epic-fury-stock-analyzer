@@ -5824,6 +5824,30 @@ def _sweep_verdict_ledger(max_fetch: int = 5) -> int:
     return updated
 
 
+# VERDICT-LEDGER AUTOSWEEP — the sweep above previously ran ONLY on
+# /api/decision-accuracy traffic, so matured verdicts sat unscored whenever
+# nobody visited. This daemon scores them (and S3-backs-up on change) every
+# 6 hours regardless of traffic. Tiny API load: pass 1 is zero-network and
+# pass 2 is capped at max_fetch=5 history pulls per sweep. Never raises.
+def _verdict_ledger_autosweep():
+    import time as _t_vs
+    while True:
+        try:
+            _t_vs.sleep(6 * 3600)
+            _swept = _sweep_verdict_ledger()
+            if _swept:
+                logger.info(f"ledger autosweep: scored {_swept} matured verdicts")
+        except Exception as _vse:
+            logger.debug(f"ledger autosweep non-fatal: {_vse}")
+
+
+try:
+    threading.Thread(target=_verdict_ledger_autosweep, daemon=True,
+                     name="verdict-ledger-autosweep").start()
+except Exception:
+    pass
+
+
 @app.get("/api/decision-accuracy")
 def decision_accuracy(request: Request):
     """Measured accuracy of the System Decision engine: hit rate by action and
