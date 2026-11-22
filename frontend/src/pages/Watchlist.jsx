@@ -102,10 +102,12 @@ function deriveSignal(direction, confidence) {
   return 'HOLD'
 }
 
-// A signal is "withheld" when the scorer could not trust the data — NOT a real
-// HOLD. The backend flags this with data_quality !== 'ok' (e.g.
-// "unreliable_price_data") and returns the confidence=40 NEUTRAL sentinel. We
-// surface this honestly as "NO SIGNAL" rather than a misleading "HOLD 40%".
+// A signal is "withheld" when the scorer could not trust the data — the
+// backend flags this with data_quality !== 'ok' (e.g. "unreliable_price_data")
+// and returns the confidence=40 NEUTRAL sentinel. A holding must ALWAYS carry
+// a verdict, so we render it as HOLD (keep — do nothing on unverified data)
+// with the data caveat in the tooltip. The withheld flag still guarantees it
+// can never drive a SELL trigger (see computeAction).
 function isWithheld(sig) {
   if (!sig) return false
   const dq = sig.data_quality
@@ -118,9 +120,9 @@ function QHFBadge({ sig }) {
   if (!sig) return null
   if (isWithheld(sig)) {
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold font-mono bg-neutral-900 border-neutral-700 text-neutral-500"
-            title={sig.note || 'Signal withheld — data could not be verified. Not a HOLD verdict.'}>
-        · NO SIGNAL
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold font-mono bg-neutral-900 border-neutral-700 text-neutral-400"
+            title={sig.note || 'Price data could not be fully verified — defaulting to HOLD (keep). Never used for SELL triggers.'}>
+        · HOLD
       </span>
     )
   }

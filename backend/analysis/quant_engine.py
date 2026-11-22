@@ -6038,6 +6038,7 @@ def analyze_watchlist_stock(symbol: str) -> dict:
 
         # Trusted live price (9-layer multi-source) used to validate history.
         _trusted_px = None
+        _trusted_prev = None
         try:
             from analytics.multi_source_adapter import multi_source_quote_batch
             _tq = multi_source_quote_batch([symbol]) or {}
@@ -6045,8 +6046,26 @@ def analyze_watchlist_stock(symbol: str) -> dict:
             _tpx = _tqd.get("price")
             if _tpx and float(_tpx) > 0:
                 _trusted_px = float(_tpx)
+            _tpv = _tqd.get("prev_close")
+            if _tpv and float(_tpv) > 0:
+                _trusted_prev = float(_tpv)
         except Exception:
             _trusted_px = None
+            _trusted_prev = None
+
+        # BIG-MOVE-AWARE BODY TOLERANCE (2026-11-21, TSLA −11% case): the body
+        # checks compare the PRIOR-5-bar median against TODAY'S live quote, so
+        # on a legitimate large single-day move every good source fails a fixed
+        # 8% band and the scorer withholds exactly when a signal matters most
+        # (TSLA: body $380 vs live $345.82 = 9.9% off → all frames rejected →
+        # a stale garbage frame won the fallback → NO SIGNAL). Widen the band
+        # by the VERIFIED day move (trusted quote vs trusted prev close, both
+        # from the same 9-layer source — never from the candidate frame being
+        # judged), capped at 30%. Normal days stay at the strict 8%.
+        _day_move = 0.0
+        if _trusted_px and _trusted_prev and _trusted_prev > 0:
+            _day_move = abs(_trusted_px / _trusted_prev - 1.0)
+        _body_tol = min(0.08 + _day_move, 0.30)
 
         def _rows(df):
             try:
@@ -6098,7 +6117,7 @@ def analyze_watchlist_stock(symbol: str) -> dict:
                 body = float(np.median(vals[-6:-1]))
                 if body <= 0:
                     return False
-                return abs(body - _trusted_px) / _trusted_px <= 0.08
+                return abs(body - _trusted_px) / _trusted_px <= _body_tol
             except Exception:
                 return False
 
@@ -6121,7 +6140,7 @@ def analyze_watchlist_stock(symbol: str) -> dict:
         if _rows(stock_df) < 60 or not _px_matches(stock_df) or not _body_matches(stock_df):
             try:
                 from analytics.multi_source_adapter import get_historical_any_source
-                _t2 = get_historical_any_source(symbol, "1y", trusted_px=_trusted_px, tol=0.08)
+                _t2 = get_historical_any_source(symbol, "1y", trusted_px=_trusted_px, tol=_body_tol)
                 if _rows(_t2) >= 1:
                     _candidates.append(_t2)
             except Exception:
@@ -6345,7 +6364,7 @@ def analyze_watchlist_stock(symbol: str) -> dict:
             _raw_last = price
             _prior_med = float(np.median(closes[-6:-1])) if len(closes) >= 6 else price
             _body_ratio = (_prior_med / _trusted_px) if _trusted_px > 0 else 1.0
-            if 0.92 <= _body_ratio <= 1.08:
+            if (1.0 - _body_tol) <= _body_ratio <= (1.0 + _body_tol):
                 # Series BODY corroborates the live quote (within 8%): trust its
                 # shape and force the current price to live, anchoring the last
                 # close to it. Kills a bad final print (last-row glitch) without

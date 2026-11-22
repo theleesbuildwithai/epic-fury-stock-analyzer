@@ -44,14 +44,17 @@ rt.get_stock_news_sentiment = lambda symbols: {
 msa.get_historical_any_source = lambda *a, **k: None
 ds.safe_download = lambda *a, **k: None
 
-_TRUSTED = {"px": None}
+_TRUSTED = {"px": None, "prev": None}
 
 
 def _fake_quote_batch(symbols):
     px = _TRUSTED["px"]
     if px is None:
         return {}
-    return {s: {"price": float(px), "change_pct": 0.0} for s in symbols}
+    base = {"price": float(px), "change_pct": 0.0}
+    if _TRUSTED.get("prev"):
+        base["prev_close"] = float(_TRUSTED["prev"])
+    return {s: dict(base) for s in symbols}
 
 
 msa.multi_source_quote_batch = _fake_quote_batch
@@ -74,9 +77,10 @@ def _make_df(closes, end_offset_days=0):
     )
 
 
-def _run(closes, trusted, end_offset_days=0):
+def _run(closes, trusted, end_offset_days=0, prev=None):
     """Patch the trusted quote + tier-1 feed, clear cache, call the real fn."""
     _TRUSTED["px"] = trusted
+    _TRUSTED["prev"] = prev
     df = _make_df(closes, end_offset_days)
     q.yf.download = lambda *a, **k: df
     try:
@@ -91,6 +95,7 @@ def _run_with_df(df, trusted):
     """Same as _run but drives the engine with a pre-built DataFrame (lets a
     test control the DatetimeIndex and per-column values directly)."""
     _TRUSTED["px"] = trusted
+    _TRUSTED["prev"] = None
     q.yf.download = lambda *a, **k: df
     try:
         q._quant_cache.clear()
@@ -374,6 +379,34 @@ def main():
     bt = q._scan_price_corruption(tick)
     check("net7 bad-tick signature fires", bt.get("corrupt") and "bad-tick" in bt.get("reason", ""),
           bt.get("reason", ""))
+
+    # --- BIG-MOVE-AWARE BODY TOLERANCE (TSLA 2026-11-21 regression): a stock
+    #     that legitimately crashes >8% in one day must still score — the body
+    #     band widens by the VERIFIED day move (trusted px vs trusted prev
+    #     close), so a good frame whose last close matches the live quote is
+    #     no longer rejected for having yesterday's prices in its body. ---
+
+    # 27. TSLA-like −11% verified day: body ~$380s, last close == live $345.82,
+    #     prev_close $390.22 -> widened band accepts the frame; scores @ live.
+    tsla_like = list(np.linspace(370, 390, 119)) + [345.82]
+    r = _run(tsla_like, 345.82, prev=390.22)
+    check("big verified down-day still scores (TSLA regression)",
+          is_ok(r) and abs(r["price"] - 345.82) <= 0.01,
+          f"price={r.get('price')} dq={r.get('data_quality')} note={r.get('note')}")
+
+    # 28. Same frame WITHOUT a verified prev close -> band stays at the strict
+    #     8% and the mismatching body is still withheld (widening is earned by
+    #     verification, never assumed).
+    r = _run(tsla_like, 345.82, prev=None)
+    check("no verified prev close keeps the strict 8% band", is_withheld(r),
+          f"dq={r.get('data_quality')} note={r.get('note')}")
+
+    # 29. Cap: even a wild verified day move cannot widen the band past 30% —
+    #     a body ~40% off the live quote is still withheld.
+    far_body = list(np.linspace(560, 580, 119)) + [400.0]
+    r = _run(far_body, 400.0, prev=600.0)
+    check("body tolerance hard-capped at 30%", is_withheld(r),
+          f"dq={r.get('data_quality')} note={r.get('note')}")
 
     print("\n" + ("ALL TESTS PASSED" if not _failures else f"FAILURES: {_failures}"))
     return 0 if not _failures else 1
