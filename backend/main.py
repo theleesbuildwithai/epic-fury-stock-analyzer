@@ -4853,8 +4853,250 @@ def search_stocks(request: Request, q: str = ""):
 _analyze_cache = {}
 _ANALYZE_CACHE_TTL = 86400  # 24h — one recommendation per ticker per day
 
+# ONE RECORD PER TICKER PER DAY. The 1y report is the canonical record: its
+# System Decision and (verdict-reconciled) entry timing are what the Analyze
+# page, the Symbols-to-Buy page and the ledgers all read. Reports for other
+# chart periods adopt the canonical verdict and are never ledgered.
+_ANALYZE_CANONICAL_PERIOD = "1y"
+_ANALYZE_UNHEALTHY_TTL = 600   # degraded computes are retried, never pinned
+_ANALYZE_MIN_BARS = {"1mo": 15, "3mo": 45, "6mo": 90, "1y": 180, "2y": 360, "5y": 700}
+_analyze_locks = {}
+_analyze_locks_guard = threading.Lock()
+
+
+def _analyze_day() -> str:
+    from datetime import datetime as _dt_ad
+    return _dt_ad.utcnow().strftime("%Y-%m-%d")
+
+
+def _analyze_lock(ticker: str):
+    with _analyze_locks_guard:
+        lk = _analyze_locks.get(ticker)
+        if lk is None:
+            if len(_analyze_locks) > 2000:
+                _analyze_locks.clear()
+            lk = _analyze_locks[ticker] = threading.RLock()
+        return lk
+
+
+def _analyze_is_current(report) -> bool:
+    """True for a report computed under the current verdict rules."""
+    try:
+        from analysis.report import REPORT_SCHEMA as _rs
+        return (isinstance(report, dict) and "decision" in report
+                and int(report.get("_schema") or 0) >= _rs)
+    except Exception:
+        return False
+
+
+def _analyze_healthy(report, period: str) -> bool:
+    """A report fit to be pinned for the day and written to the ledger.
+
+    Degraded computes (no price, withheld verdict, a series the live quote
+    disagreed with, too few bars, a stale last bar) are served but never
+    pinned or ledgered, so a provider hiccup cannot become the day's answer.
+    """
+    try:
+        if not isinstance(report, dict) or "error" in report:
+            return False
+        d = report.get("decision")
+        if not isinstance(d, dict) or not d.get("ok"):
+            return False
+        if report.get("_data_drift"):
+            return False
+        px = float((report.get("latest") or {}).get("price") or 0)
+        if px <= 0:
+            return False
+        if int(report.get("data_points") or 0) < _ANALYZE_MIN_BARS.get(period, 15):
+            return False
+        chart = report.get("chart_data") or []
+        last = str((chart[-1] or {}).get("date") or "")[:10] if chart else ""
+        from datetime import datetime as _dt_ah
+        if (_dt_ah.utcnow() - _dt_ah.strptime(last, "%Y-%m-%d")).days > 6:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _analyze_persist(ticker: str, period: str, report: dict, day: str = None):
+    try:
+        import json as _json_ap
+        from predictions.models import set_trading_state as _sts_ap
+        _sts_ap(f"analyze:{ticker}:{period}:{day or _analyze_day()}",
+                _json_ap.dumps(report, default=str))
+    except Exception as _pwe:
+        logger.debug(f"analyze persistent-cache write failed (non-fatal): {_pwe}")
+
+
+def _analyze_gate_earnings(ticker: str, period: str, report: dict) -> dict:
+    """Serve-time earnings blackout. The earnings date is sometimes learned
+    AFTER the day's verdict was computed; a bullish verdict inside 7 days of
+    the print is then lowered to HOLD here, on every read. Zero network."""
+    try:
+        d = report.get("decision")
+        if not (isinstance(d, dict) and d.get("ok")
+                and d.get("action") in ("BUY", "ACCUMULATE")):
+            return report
+        from predictions.earnings_cache import get_days_until_earnings as _gde
+        days = _gde(ticker)
+        if days is None or not (0 <= int(days) <= 7):
+            return report
+        from analysis.decision_engine import apply_earnings_gate as _aeg
+        from analysis.stb_timing import reconcile_with_verdict as _rwv
+        gated = _aeg(d, days)
+        if gated is d:
+            return report
+        out = dict(report)
+        out["decision"] = gated
+        out["timing"] = _rwv(report.get("timing"), gated)
+        hd = report.get("hold_duration")
+        if isinstance(hd, dict):
+            hd = dict(hd)
+            hd["entry_guidance"] = "Do not add here"
+            out["hold_duration"] = hd
+        ent = _analyze_cache.get(f"{ticker}:{period}")
+        if ent and ent.get("data") is report:
+            ent["data"] = out
+        if out.get("_pinned"):
+            _analyze_persist(ticker, period, out)
+        return out
+    except Exception as _ge:
+        logger.debug(f"analyze earnings gate non-fatal: {_ge}")
+        return report
+
+
+def _analyze_cached_report(ticker: str, period: str = None):
+    """Today's record for a ticker from memory, then SQLite. ZERO network.
+    Returns None when there is no current record."""
+    period = period or _ANALYZE_CANONICAL_PERIOD
+    import time as _t_ac
+    import json as _json_ac
+    day = _analyze_day()
+    key = f"{ticker}:{period}"
+    try:
+        ent = _analyze_cache.get(key)
+        if ent and ent.get("day") == day and _analyze_is_current(ent.get("data")) \
+                and (_t_ac.time() - ent["ts"]) < ent.get("ttl", _ANALYZE_CACHE_TTL):
+            return _analyze_gate_earnings(ticker, period, ent["data"])
+    except Exception:
+        pass
+    try:
+        from predictions.models import get_trading_state as _gts_ac
+        raw = _gts_ac(f"analyze:{ticker}:{period}:{day}", "")
+        if raw:
+            stored = _json_ac.loads(raw)
+            if _analyze_is_current(stored):
+                ts = float(stored.get("_computed_at") or _t_ac.time())
+                if len(_analyze_cache) > 1500:
+                    for _k in [k for k, v in _analyze_cache.items() if v.get("day") != day]:
+                        _analyze_cache.pop(_k, None)
+                _analyze_cache[key] = {"data": stored, "ts": ts, "day": day,
+                                       "ttl": _ANALYZE_CACHE_TTL, "src": "persistent"}
+                return _analyze_gate_earnings(ticker, period, stored)
+    except Exception as _pe:
+        logger.debug(f"analyze persistent-cache read failed (non-fatal): {_pe}")
+    return None
+
+
+def _analyze_store(ticker: str, period: str, report: dict, auto: bool = False,
+                   record: bool = True):
+    """Cache a fresh report and, for the canonical record, write the ledger."""
+    import time as _t_as
+    healthy = _analyze_healthy(report, period)
+    canonical = (period == _ANALYZE_CANONICAL_PERIOD)
+    wrote = False
+    if canonical and healthy and record:
+        try:
+            from predictions.verdict_ledger import record_verdict, score_pending
+            from datetime import datetime as _dt_as
+            # Unattended fills on a weekend would log the Friday close three
+            # times over; a person opening the page still records.
+            if not (auto and _dt_as.utcnow().weekday() >= 5):
+                wrote = bool(record_verdict(
+                    ticker, report.get("decision"),
+                    forecast=report.get("forecast"),
+                    price=(report.get("latest") or {}).get("price")))
+            wrote = bool(score_pending(ticker, report.get("chart_data") or [])) or wrote
+        except Exception as _vle:
+            logger.debug(f"verdict ledger non-fatal: {_vle}")
+    report["_pinned"] = bool(healthy)
+    try:
+        if len(_analyze_cache) > 1500:
+            _d = _analyze_day()
+            for _k in [k for k, v in _analyze_cache.items() if v.get("day") != _d]:
+                _analyze_cache.pop(_k, None)
+        _analyze_cache[f"{ticker}:{period}"] = {
+            "data": report, "ts": _t_as.time(), "day": _analyze_day(),
+            "ttl": _ANALYZE_CACHE_TTL if healthy else _ANALYZE_UNHEALTHY_TTL,
+            "src": "memory"}
+    except Exception:
+        pass
+    if healthy:
+        _analyze_persist(ticker, period, report)
+    if wrote:
+        try:
+            from predictions.db_persistence import request_backup as _rb_as
+            _rb_as("verdict-ledger")
+        except Exception:
+            pass
+
+
+def _analyze_adopt_canonical(report: dict, canon: dict) -> dict:
+    """A non-canonical-period report shows the canonical verdict and entry
+    call. Its own chart, indicators and forecast stay period-specific."""
+    try:
+        if not (isinstance(canon, dict) and isinstance(canon.get("decision"), dict)):
+            return report
+        report["period_decision"] = report.get("decision")
+        report["decision"] = canon.get("decision")
+        report["timing"] = canon.get("timing")
+        report["_verdict_period"] = _ANALYZE_CANONICAL_PERIOD
+        chd, rhd = canon.get("hold_duration"), report.get("hold_duration")
+        if isinstance(chd, dict) and isinstance(rhd, dict) and chd.get("entry_guidance"):
+            rhd["entry_guidance"] = chd["entry_guidance"]
+    except Exception:
+        pass
+    return report
+
+
+def _analyze_compute(ticker: str, period: str = None, force: bool = False,
+                     auto: bool = False, record: bool = True) -> dict:
+    """Today's report for (ticker, period): cached, else computed ONCE under a
+    per-ticker lock so concurrent callers (page loads, the STB fill worker)
+    share one computation and one answer. Returns {"error": ...} on failure."""
+    period = period or _ANALYZE_CANONICAL_PERIOD
+    import time as _t_cp
+    lk = _analyze_lock(ticker)
+    got = lk.acquire(timeout=45)
+    try:
+        if not force:
+            hit = _analyze_cached_report(ticker, period)
+            if hit is not None:
+                return hit
+        canon = None
+        if period != _ANALYZE_CANONICAL_PERIOD:
+            canon = _analyze_compute(ticker, _ANALYZE_CANONICAL_PERIOD, auto=auto,
+                                     record=record)
+            if not isinstance(canon, dict) or "error" in canon:
+                canon = None
+        report = generate_full_report(ticker, period)
+        if not isinstance(report, dict) or "error" in report:
+            return report if isinstance(report, dict) else {"error": "analysis failed"}
+        report["_computed_at"] = _t_cp.time()
+        if canon is not None:
+            report = _analyze_adopt_canonical(report, canon)
+        _analyze_store(ticker, period, report, auto=auto, record=record)
+        return _analyze_gate_earnings(ticker, period, report)
+    finally:
+        if got:
+            try:
+                lk.release()
+            except Exception:
+                pass
+
 @app.get("/api/analyze/{ticker}")
-def analyze_stock(request: Request, ticker: str, period: str = "1y"):
+def analyze_stock(request: Request, ticker: str, period: str = "1y", side: int = 0):
     """Full stock analysis — the main endpoint.
 
     CACHED: per-ticker 5-min cache. With the deterministic Monte Carlo
@@ -4867,46 +5109,26 @@ def analyze_stock(request: Request, ticker: str, period: str = "1y"):
     if period not in ("1mo", "3mo", "6mo", "1y", "2y", "5y"):
         raise HTTPException(status_code=400, detail="Invalid period")
 
-    # DOUBLE-LAYER CACHE for absolute answer stability:
-    #   1. In-memory (fast, 24h TTL)
-    #   2. Persistent (SQLite trading_state, S3-synced) — keyed by
-    #      ticker+period+DATE. Once a date's answer is computed, the SAME
-    #      answer returns even across App Runner restarts / new deploys.
-    # This is what guarantees "Strong Buy" can't flip to "Sell" when nothing
-    # has changed: the answer is pinned to the date.
+    # DOUBLE-LAYER CACHE for absolute answer stability (memory + SQLite keyed
+    # by ticker+period+UTC date), read through ONE accessor so every page gets
+    # the same record. See _analyze_cached_report / _analyze_compute above.
     import time as _t_an
     import json as _json_an
-    from datetime import datetime as _dt_an
-    today_key = _dt_an.utcnow().strftime("%Y-%m-%d")
-    cache_key = f"{clean_ticker}:{period}"
-    persist_key = f"analyze:{clean_ticker}:{period}:{today_key}"
-
-    # Layer 1: in-memory fast path
-    cached = _analyze_cache.get(cache_key)
-    if cached and (_t_an.time() - cached["ts"]) < _ANALYZE_CACHE_TTL:
-        result = dict(cached["data"])
-        result["_cache_age_seconds"] = round(_t_an.time() - cached["ts"], 1)
-        result["_cache_source"] = "memory"
+    cached = _analyze_cached_report(clean_ticker, period)
+    if cached is not None:
+        result = dict(cached)
+        try:
+            result["_cache_age_seconds"] = round(
+                _t_an.time() - float(cached.get("_computed_at") or _t_an.time()), 1)
+        except Exception:
+            pass
+        result["_cache_source"] = (_analyze_cache.get(f"{clean_ticker}:{period}") or {}).get("src", "memory")
         return result
 
-    # Layer 2: persistent — survives restarts and new deploys
     try:
-        from predictions.models import get_trading_state as _gts
-        raw = _gts(persist_key, "")
-        if raw:
-            try:
-                stored = _json_an.loads(raw)
-                _analyze_cache[cache_key] = {"data": stored, "ts": _t_an.time()}
-                out = dict(stored)
-                out["_cache_source"] = "persistent"
-                return out
-            except Exception:
-                pass
-    except Exception as _pe:
-        logger.debug(f"analyze persistent-cache read failed (non-fatal): {_pe}")
-
-    try:
-        report = generate_full_report(clean_ticker, period)
+        # side=1: a benchmark / long-history fetch made for a chart panel on
+        # another ticker's page. It is served normally but never ledgered.
+        report = _analyze_compute(clean_ticker, period, record=not side)
         if "error" in report:
             # FINAL SAFETY NET (2026-05-31): before 404'ing, look back
             # up to 14 days in the persistent analyze cache.  If
@@ -4998,6 +5220,7 @@ def analyze_stock(request: Request, ticker: str, period: str = "1y"):
                                 import json as _json_lr
                                 _last = _json_lr.loads(_raw)
                                 _last["_cache_source"] = f"stub_old_cache_back{_back}d"
+                                _last["_stale_days"] = max(_back, 1)
                                 _last["_stale_note"] = (
                                     f"Live data unavailable. Showing analysis "
                                     f"from {_back} day(s) ago. Refresh later."
@@ -5046,31 +5269,7 @@ def analyze_stock(request: Request, ticker: str, period: str = "1y"):
                 ),
                 "_degraded": True,
             }
-        # VERDICT LEDGER — record today's decision and score matured past
-        # verdicts for this ticker using the history we already fetched.
-        # Zero extra requests; a ledger failure never breaks the response.
-        try:
-            from predictions.verdict_ledger import record_verdict, score_pending
-            if isinstance(report, dict) and not report.get("_degraded"):
-                record_verdict(
-                    clean_ticker,
-                    report.get("decision"),
-                    forecast=report.get("forecast"),
-                    price=(report.get("latest") or {}).get("price"),
-                )
-                score_pending(clean_ticker, report.get("chart_data") or [])
-        except Exception as _vle:
-            logger.debug(f"verdict ledger non-fatal: {_vle}")
-        # Write to BOTH layers
-        try:
-            _analyze_cache[cache_key] = {"data": report, "ts": _t_an.time()}
-        except Exception:
-            pass
-        try:
-            from predictions.models import set_trading_state as _sts
-            _sts(persist_key, _json_an.dumps(report, default=str))
-        except Exception as _pwe:
-            logger.debug(f"analyze persistent-cache write failed (non-fatal): {_pwe}")
+        # Ledger + both cache layers were written by _analyze_compute.
         return report
     except HTTPException:
         raise
@@ -5270,9 +5469,8 @@ def analyze_extras(request: Request, ticker: str, price: float = None):
         """
         _out = dict(_payload or {})
         _ed = (_out.get("earnings") or {}).get("days_until")
-        _out["timing"] = _extras_timing(clean_ticker, price=price, earnings_days=_ed)
-        # Persist next_date so the analyze path's earnings hard-gate can read
-        # days-until with ZERO network. Fail-safe: never breaks the response.
+        # Persist next_date FIRST so the record read below already applies the
+        # earnings gate. Zero network; never breaks the response.
         try:
             _nd = (_out.get("earnings") or {}).get("next_date")
             if _nd:
@@ -5280,6 +5478,31 @@ def analyze_extras(request: Request, ticker: str, price: float = None):
                 save_next_earnings(clean_ticker, _nd)
         except Exception:
             pass
+        # ONE ENTRY CALL PER TICKER: when today's record exists its entry
+        # timing (already capped by the System Decision) is returned, so this
+        # endpoint can never show a different call than the Analyze verdict or
+        # the Symbols-to-Buy page. Without a record the fresh read is capped
+        # as "verdict pending" — never a standalone buy.
+        _rec = None
+        try:
+            _rec = _analyze_cached_report(clean_ticker, _ANALYZE_CANONICAL_PERIOD)
+        except Exception:
+            _rec = None
+        if isinstance(_rec, dict) and isinstance(_rec.get("timing"), dict):
+            _out["timing"] = _rec["timing"]
+            _out["timing_source"] = "record"
+        else:
+            _raw_t = _extras_timing(clean_ticker, price=price, earnings_days=_ed)
+            try:
+                from analysis.stb_timing import reconcile_with_verdict as _rwv_ex
+                _out["timing"] = _rwv_ex(
+                    _raw_t, _rec.get("decision") if isinstance(_rec, dict) else None)
+            except Exception:
+                _out["timing"] = None
+            _out["timing_source"] = "live"
+        _d_ex = _rec.get("decision") if isinstance(_rec, dict) else None
+        _out["verdict_action"] = (_d_ex.get("action") if isinstance(_d_ex, dict)
+                                  and _d_ex.get("ok") else None)
         return _out
 
     # Layer 1: in-memory (reuse the analyze cache dict; 24h TTL).
@@ -5433,7 +5656,8 @@ def system_health(request: Request):
     except Exception:
         pass
     out = {"ok": True, "sources": {}, "observed_since_utc": None,
-           "uptime_seconds": None, "verdict_ledger": None}
+           "uptime_seconds": None, "verdict_ledger": None,
+           "stb_ledger": None, "persistence": None}
     try:
         from analytics.source_health import snapshot
         snap = snapshot()
@@ -5449,6 +5673,22 @@ def system_health(request: Request):
             "total_verdicts": summ.get("total_verdicts"),
             "scored_30d": summ.get("scored_30d"),
         }
+    except Exception:
+        pass
+    try:
+        from predictions.verdict_ledger import stb_accuracy_summary
+        _ss = stb_accuracy_summary() or {}
+        out["stb_ledger"] = {"total_picks": _ss.get("total_picks"),
+                             "distinct_tickers": _ss.get("distinct_tickers")}
+    except Exception:
+        pass
+    try:
+        from predictions.db_persistence import persistence_status
+        out["persistence"] = persistence_status()
+    except Exception:
+        pass
+    try:
+        out["stb_fill"] = _stb_fill_status()
     except Exception:
         pass
     return out
@@ -5773,42 +6013,65 @@ def _sweep_verdict_ledger(max_fetch: int = 5) -> int:
     from predictions.verdict_ledger import pending_matured_tickers, score_pending
     from predictions.models import get_db as _sw_db
 
+    # Housekeeping: day records older than 21 days are no longer served by
+    # any fallback; without pruning they grow the DB (and every S3 backup).
+    try:
+        from datetime import datetime as _dt_sw, timedelta as _td_sw
+        _cut = (_dt_sw.utcnow() - _td_sw(days=21)).strftime("%Y-%m-%d")
+        conn = _sw_db()
+        conn.execute(
+            "DELETE FROM trading_state WHERE (key LIKE 'analyze:%' OR "
+            "key LIKE 'analyze_extras:%') AND substr(key, -10) < ? "
+            "AND substr(key, -10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'",
+            (_cut,))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
     tickers = pending_matured_tickers()
     if not tickers:
         return 0
     updated = 0
     # Pass 1: locally cached history — zero upstream requests.
-    for t in tickers[:40]:
-        chart = None
+    for t in tickers[:60]:
+        chart, as_of = None, None
         try:
             conn = _sw_db()
             row = conn.execute(
-                "SELECT value FROM trading_state WHERE key LIKE ? "
-                "ORDER BY updated_at DESC LIMIT 1",
-                (f"analyze:{t}:%",),
+                "SELECT key, value FROM trading_state WHERE key LIKE ? "
+                "ORDER BY substr(key, -10) DESC LIMIT 1",
+                (f"analyze:{t}:{_ANALYZE_CANONICAL_PERIOD}:%",),
             ).fetchone()
             conn.close()
             if row:
                 payload = _json_sw.loads(row["value"])
-                if isinstance(payload, dict):
+                # A rescaled series is not real price history — never score from it.
+                if isinstance(payload, dict) and not payload.get("_data_drift"):
                     chart = payload.get("chart_data")
+                    # The last bar of a cached record may be a partial session.
+                    as_of = str(row["key"])[-10:]
         except Exception:
             pass
         if chart:
             try:
-                updated += score_pending(t, chart)
+                updated += score_pending(t, chart, as_of=as_of)
             except Exception:
                 pass
-    # Pass 2: capped network fallback for tickers still unscored.
+    # Pass 2: capped network fallback for tickers still unscored. Tickers are
+    # tried fewest-attempts-first so a handful that never return history
+    # cannot take every slot forever.
     fetched = 0
     try:
-        for t in pending_matured_tickers():
+        _att = _sweep_attempts
+        for t in sorted(pending_matured_tickers(), key=lambda x: (_att.get(x, 0), x)):
             if fetched >= max_fetch:
                 break
             fetched += 1
+            _att[t] = _att.get(t, 0) + 1
             try:
                 from analysis.market_data import get_historical_data
-                hist = get_historical_data(t, "3mo")
+                hist = get_historical_data(t, "6mo")
                 if hist:
                     updated += score_pending(t, hist)
             except Exception:
@@ -5817,11 +6080,31 @@ def _sweep_verdict_ledger(max_fetch: int = 5) -> int:
         pass
     if updated:
         try:
-            from predictions.db_persistence import backup_db_to_s3
-            backup_db_to_s3()
+            from predictions.db_persistence import request_backup as _rb_sw
+            _rb_sw("ledger-sweep")
         except Exception:
             pass
     return updated
+
+
+_sweep_attempts = {}
+_sweep_state = {"running": False}
+
+
+def _sweep_in_background():
+    """Run the scoring sweep off the request thread (history fetches can be slow)."""
+    if _sweep_state["running"]:
+        return
+    _sweep_state["running"] = True
+
+    def _run():
+        try:
+            _sweep_verdict_ledger()
+        except Exception as _e:
+            logger.debug(f"ledger sweep non-fatal: {_e}")
+        finally:
+            _sweep_state["running"] = False
+    threading.Thread(target=_run, daemon=True, name="verdict-ledger-sweep").start()
 
 
 # VERDICT-LEDGER AUTOSWEEP — the sweep above previously ran ONLY on
@@ -5831,9 +6114,13 @@ def _sweep_verdict_ledger(max_fetch: int = 5) -> int:
 # pass 2 is capped at max_fetch=5 history pulls per sweep. Never raises.
 def _verdict_ledger_autosweep():
     import time as _t_vs
+    _first = True
     while True:
         try:
-            _t_vs.sleep(6 * 3600)
+            # First sweep 5 minutes after boot, then every 6 hours: a restart
+            # used to push scoring back by a full 6 hours every time.
+            _t_vs.sleep(300 if _first else 6 * 3600)
+            _first = False
             _swept = _sweep_verdict_ledger()
             if _swept:
                 logger.info(f"ledger autosweep: scored {_swept} matured verdicts")
@@ -5855,19 +6142,48 @@ def decision_accuracy(request: Request):
     active scoring sweep first so matured verdicts are always settled."""
     check_rate_limit(request.client.host)
     try:
-        swept = _sweep_verdict_ledger()
+        _sweep_in_background()
     except Exception as _swe:
-        swept = 0
         logger.debug(f"ledger sweep non-fatal: {_swe}")
     try:
-        from predictions.verdict_ledger import accuracy_summary
+        from predictions.verdict_ledger import accuracy_summary, stb_accuracy_summary
         out = accuracy_summary()
         if isinstance(out, dict):
-            out["swept_this_call"] = swept
+            out["sweep_running"] = bool(_sweep_state.get("running"))
+            try:
+                out["stb_picks"] = stb_accuracy_summary()
+            except Exception:
+                out["stb_picks"] = {"ok": False}
         return out
     except Exception as e:
         logger.debug(f"decision-accuracy failed (non-fatal): {e}")
         return {"ok": False, "error": "accuracy summary unavailable"}
+
+
+@app.get("/api/verdict-ledger")
+def verdict_ledger_rows(request: Request, table: str = "verdict", limit: int = 500):
+    """Row-level read of a ledger: table=verdict (System Decisions) or
+    table=stb (Symbols-to-Buy picks). Newest first. Always HTTP 200."""
+    check_rate_limit(request.client.host)
+    if table not in ("verdict", "stb"):
+        raise HTTPException(status_code=400, detail="Invalid table")
+    try:
+        from predictions.verdict_ledger import ledger_rows
+        rows = ledger_rows(table, limit)
+        return {"ok": True, "table": table, "count": len(rows), "rows": rows}
+    except Exception as e:
+        logger.debug(f"verdict-ledger read failed (non-fatal): {e}")
+        return {"ok": False, "table": table, "count": 0, "rows": []}
+
+
+@app.on_event("shutdown")
+def _flush_ledger_backup_on_shutdown():
+    """Push any pending ledger backup before the instance is replaced."""
+    try:
+        from predictions.db_persistence import flush_backup
+        flush_backup()
+    except Exception:
+        pass
 
 
 @app.get("/api/market-news")
@@ -8479,6 +8795,190 @@ def api_finnhub_status(request: Request):
 
 
 
+# ── STB ⇄ ANALYZE: one record per ticker ────────────────────────────────────
+# Every Symbols-to-Buy pick shows the verdict and entry call of its Analyze
+# day record. Records that do not exist yet are computed by ONE background
+# worker, one ticker at a time behind the market-data throttle (about two
+# Yahoo requests per ticker per day), with per-ticker backoff and a circuit
+# breaker so a provider outage is never hammered.
+import collections as _stb_collections
+_stb_fill = {
+    "queue": _stb_collections.deque(), "queued": set(), "running": False,
+    "fails": {}, "next_ok": {}, "forced": {}, "consec_fail": 0,
+    "pause_until": 0.0, "done": 0, "last_error": "",
+}
+_stb_fill_guard = threading.Lock()
+_stb_ledgered = set()          # (ticker, day) already written to the pick ledger
+_STB_FILL_SPACING = 4.0        # seconds between tickers, on top of the throttle
+
+
+def _stb_fill_status() -> dict:
+    import time as _t_fs
+    return {"queued": len(_stb_fill["queue"]), "running": bool(_stb_fill["running"]),
+            "computed": _stb_fill["done"], "consecutive_failures": _stb_fill["consec_fail"],
+            "paused": _stb_fill["pause_until"] > _t_fs.time(),
+            "last_error": _stb_fill["last_error"]}
+
+
+def _stb_fill_enqueue(tickers, force: bool = False):
+    """Queue tickers whose day record is missing (or, with force, stale)."""
+    import time as _t_fe
+    now = _t_fe.time()
+    start = False
+    with _stb_fill_guard:
+        for t in tickers or []:
+            t = str(t or "").upper()
+            if not t or t in _stb_fill["queued"]:
+                continue
+            if _stb_fill["next_ok"].get(t, 0) > now:
+                continue
+            _stb_fill["queue"].append((t, bool(force)))
+            _stb_fill["queued"].add(t)
+        if _stb_fill["queue"] and not _stb_fill["running"]:
+            _stb_fill["running"] = True
+            start = True
+    if start:
+        threading.Thread(target=_stb_fill_worker, daemon=True,
+                         name="stb-verdict-fill").start()
+
+
+def _stb_fill_worker():
+    import time as _t_fw
+    try:
+        while True:
+            with _stb_fill_guard:
+                if not _stb_fill["queue"] or _stb_fill["pause_until"] > _t_fw.time():
+                    _stb_fill["queue"].clear()
+                    _stb_fill["queued"].clear()
+                    _stb_fill["running"] = False
+                    return
+                t, force = _stb_fill["queue"].popleft()
+            ok = False
+            try:
+                if force or _analyze_cached_report(t) is None:
+                    rep = _analyze_compute(t, _ANALYZE_CANONICAL_PERIOD,
+                                           force=force, auto=True)
+                    ok = isinstance(rep, dict) and "error" not in rep
+                    if not ok:
+                        _stb_fill["last_error"] = str((rep or {}).get("error", ""))[:160]
+                    _t_fw.sleep(_STB_FILL_SPACING)
+                else:
+                    ok = True
+            except Exception as _fe:
+                _stb_fill["last_error"] = f"{type(_fe).__name__}: {str(_fe)[:120]}"
+            now = _t_fw.time()
+            with _stb_fill_guard:
+                _stb_fill["queued"].discard(t)
+                if ok:
+                    _stb_fill["done"] += 1
+                    _stb_fill["consec_fail"] = 0
+                    _stb_fill["fails"].pop(t, None)
+                    if force:
+                        # A forced re-grade that does not close the price gap is
+                        # a feed disagreement — back off instead of looping.
+                        n = _stb_fill["forced"].get(t, 0) + 1
+                        _stb_fill["forced"][t] = n
+                        _stb_fill["next_ok"][t] = now + min(21600, 1800 * (2 ** (n - 1)))
+                else:
+                    n = _stb_fill["fails"].get(t, 0) + 1
+                    _stb_fill["fails"][t] = n
+                    _stb_fill["next_ok"][t] = now + min(21600, 300 * (2 ** (n - 1)))
+                    _stb_fill["consec_fail"] += 1
+                    if _stb_fill["consec_fail"] >= 4:
+                        # Circuit breaker: the provider is failing — stop for
+                        # 15 minutes rather than keep sending requests.
+                        _stb_fill["pause_until"] = now + 900
+                        _stb_fill["consec_fail"] = 0
+    except Exception as _we:
+        logger.debug(f"stb fill worker non-fatal: {_we}")
+        with _stb_fill_guard:
+            _stb_fill["running"] = False
+
+
+def _stb_ledger_sync(picks, records):
+    """Write today's pick-ledger rows for picks whose record is ready. One row
+    per ticker per day (first call of the day stands). Weekdays only."""
+    try:
+        from datetime import datetime as _dt_ls
+        if _dt_ls.utcnow().weekday() >= 5:
+            return 0
+        day = _analyze_day()
+        from predictions.verdict_ledger import record_stb_pick
+        from analysis.stb_unify import record_price as _rp_ls
+        wrote = 0
+        if len(_stb_ledgered) > 5000:
+            _stb_ledgered.clear()
+        for p in picks or []:
+            t = str(p.get("ticker") or "").upper()
+            if not t or (t, day) in _stb_ledgered or p.get("verdict_state") != "ready":
+                continue
+            rec = (records or {}).get(t)
+            if not isinstance(rec, dict) or not rec.get("_pinned"):
+                continue
+            try:
+                if record_stb_pick(t, p, p.get("timing"), rec.get("decision"),
+                                   forecast=rec.get("forecast"), price=_rp_ls(rec)):
+                    wrote += 1
+                d = rec.get("decision") or {}
+                if d.get("ok") and isinstance(p.get("timing"), dict) and p["timing"].get("ok"):
+                    _stb_ledgered.add((t, day))
+            except Exception:
+                continue
+        if wrote:
+            try:
+                from predictions.db_persistence import request_backup as _rb_ls
+                _rb_ls("stb-ledger")
+            except Exception:
+                pass
+        return wrote
+    except Exception as _le:
+        logger.debug(f"stb ledger sync non-fatal: {_le}")
+        return 0
+
+
+def _stb_unify_served(formatted_longs):
+    """Make the served picks say what their Analyze records say. Fail-closed:
+    on any error every entry call is withheld rather than shown as a buy."""
+    try:
+        from analysis.stb_unify import unify_picks
+        tickers = [str(p.get("ticker") or "").upper() for p in formatted_longs if p.get("ticker")]
+        records = {}
+        for t in tickers:
+            try:
+                records[t] = _analyze_cached_report(t)
+            except Exception:
+                records[t] = None
+        picks, meta = unify_picks(formatted_longs, records)
+        _stb_fill_enqueue(meta.get("pending"))
+        _stb_fill_enqueue(meta.get("stale"), force=True)
+        _stb_ledger_sync(picks, records)
+        return picks, {
+            "ready": len(meta.get("ready") or []),
+            "pending": len(meta.get("pending") or []) + len(meta.get("stale") or []),
+            "total": len(picks),
+            "gated": meta.get("gated") or [],
+        }
+    except Exception as _ue:
+        logger.warning(f"STB unify failed — entry calls withheld: {_ue}")
+        out = []
+        try:
+            from analysis.stb_timing import reconcile_with_verdict as _rwv_u
+            for p in formatted_longs:
+                q = dict(p)
+                q["timing"] = _rwv_u(q.get("timing"), None)
+                q["system_verdict"] = {"ok": False, "status": "PENDING", "action": None}
+                q["verdict_state"] = "pending"
+                out.append(q)
+        except Exception:
+            for p in formatted_longs:
+                q = dict(p)
+                q["timing"] = None
+                q["system_verdict"] = {"ok": False, "status": "PENDING", "action": None}
+                q["verdict_state"] = "pending"
+                out.append(q)
+        return out, {"ready": 0, "pending": len(out), "total": len(out), "gated": []}
+
+
 @app.get("/api/symbols-to-buy")
 def api_symbols_to_buy(request: Request, force_refresh: bool = False):
     """SYMBOLS TO BUY — fundamental long-term picks (4-12 week holds).
@@ -8502,6 +9002,14 @@ def api_symbols_to_buy(request: Request, force_refresh: bool = False):
         # Try cached fundamental picks first (6h TTL)
         cache_entry = _quant_cache.get("fundamental_picks")
         cache_age = (_t_stb.time() - cache_entry.get("time", 0)) if cache_entry else None
+        # Displayed age uses the true build time (the scheduler's `time` is
+        # back-dated on cold starts to force an early rebuild).
+        _shown_age = cache_age
+        try:
+            if cache_entry and cache_entry.get("built_at"):
+                _shown_age = _t_stb.time() - float(cache_entry["built_at"])
+        except Exception:
+            _shown_age = cache_age
         has_picks = bool(cache_entry and cache_entry.get("data") and
                          len(cache_entry["data"].get("long_picks") or []) > 0)
 
@@ -8668,8 +9176,8 @@ def api_symbols_to_buy(request: Request, force_refresh: bool = False):
                     if not _sym:
                         continue
                     _lq = _l9_quotes.get(_sym) or _l9_quotes.get(_sym.upper())
-                    if not _lq:
-                        continue
+                    if not _lq or _lq.get("_stale"):
+                        continue  # a stale last-resort cache price is not a live quote
                     _live_px = float(_lq.get("price") or 0)
                     _ep = float(_fp.get("entry_price") or 0)
                     if _live_px <= 0 or _ep <= 0:
@@ -9197,14 +9705,20 @@ def api_symbols_to_buy(request: Request, force_refresh: bool = False):
             except Exception:
                 pass
 
+        # ── FINAL LAYER: one verdict per ticker ──────────────────────────────
+        # Each pick takes the System Decision and entry call of its Analyze
+        # day record, so this page and the Analyze page always agree.
+        formatted_longs, _verdicts = _stb_unify_served(formatted_longs)
+
         # Re-sequence ranks after any drops
         for _i, _p in enumerate(formatted_longs):
             _p["rank"] = _i + 1
 
         return {
             "ok": True,
+            "verdicts": _verdicts,
             "generated_at": data.get("generated_at") or "unknown",
-            "cache_age_seconds": (round(cache_age, 1) if (cache_age is not None and cache_age < 86400) else None),
+            "cache_age_seconds": (round(_shown_age, 1) if (_shown_age is not None and _shown_age < 86400) else None),
             "cache_is_restoring": not has_picks,
             "regime": "FUNDAMENTAL",
             "regime_confidence": 100,

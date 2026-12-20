@@ -134,7 +134,10 @@ export default function AnalysisDashboard({ data, quantSignal }) {
   // every headline on this page speaks with that word — the technical signal
   // never gets to print "Strong Buy" next to a composite HOLD. Technical-only
   // wording is used only as a fallback when the engine withheld a verdict.
-  const verdict = data.decision?.ok ? data.decision.action : null
+  // A WITHHELD verdict (data failed integrity checks) prints UNRATED — it never
+  // falls back to the technical signal's "Strong Buy".
+  const verdictWithheld = !!(data.decision && data.decision.ok === false)
+  const verdict = data.decision?.ok ? data.decision.action : (verdictWithheld ? 'UNRATED' : null)
   const verdictBull = verdict === 'BUY' || verdict === 'ACCUMULATE'
   const verdictBear = verdict === 'REDUCE' || verdict === 'AVOID'
   // Short entry-box guidance per action — matches the engine's instruction.
@@ -203,7 +206,7 @@ export default function AnalysisDashboard({ data, quantSignal }) {
               </div>
               <div className="text-center bg-neutral-900/50 rounded-lg px-5 py-3 border border-neutral-800/50">
                 <p className="text-neutral-500 text-[10px] uppercase tracking-wider">Entry</p>
-                <p className="text-white font-medium text-sm">{verdictEntry || data.hold_duration.entry_guidance}</p>
+                <p className="text-white font-medium text-sm">{verdictWithheld ? 'Verdict withheld — no entry' : (verdictEntry || data.hold_duration.entry_guidance)}</p>
               </div>
             </div>
           </div>
@@ -346,7 +349,7 @@ export default function AnalysisDashboard({ data, quantSignal }) {
       {/* Middle: Signal + Risk side by side */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-1">
-          <RiskScore risk={data.risk} signal={data.signal} />
+          <RiskScore risk={data.risk} signal={data.signal} decision={data.decision} />
 
           {/* Add to / Remove from Watchlist */}
           {onWatchlist ? (

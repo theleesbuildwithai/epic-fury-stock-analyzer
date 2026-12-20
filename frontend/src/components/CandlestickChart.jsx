@@ -213,9 +213,9 @@ export default function CandlestickChart({ ticker, chartData: initialData }) {
               </span>
               {latestPrice.close && processedData.length > 1 && (
                 <span className={`text-sm font-mono font-bold px-2 py-0.5 rounded ${
-                  latestPrice.isUp ? 'text-green-400 bg-green-500/10' : 'text-red-400 bg-red-500/10'
+                  (latestPrice.close >= (processedData[processedData.length - 2]?.close ?? latestPrice.close)) ? 'text-green-400 bg-green-500/10' : 'text-red-400 bg-red-500/10'
                 }`}>
-                  {latestPrice.isUp ? '+' : ''}
+                  {(latestPrice.close >= (processedData[processedData.length - 2]?.close ?? latestPrice.close)) ? '+' : ''}
                   {processedData.length >= 2 && processedData[processedData.length - 2]?.close
                     ? (((latestPrice.close - processedData[processedData.length - 2].close) /
                         processedData[processedData.length - 2].close) * 100).toFixed(2)

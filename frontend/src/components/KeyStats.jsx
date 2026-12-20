@@ -18,7 +18,7 @@ export default function KeyStats({ info, latest, supportResistance }) {
 
   const fp = (v) => v != null ? `$${v.toFixed(2)}` : 'N/A'
 
-  const priceChange = (info.current_price || 0) - (info.previous_close || 0)
+  const priceChange = info.previous_close > 0 ? (info.current_price || 0) - info.previous_close : 0
   const priceChangePct = info.previous_close ? ((priceChange / info.previous_close) * 100).toFixed(2) : '0.00'
   const isUp = priceChange >= 0
 

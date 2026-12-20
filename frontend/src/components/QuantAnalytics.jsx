@@ -597,7 +597,7 @@ function EntryTimingPanel({ t }) {
 
       {Number.isFinite(Number(t.extension_atr)) && (
         <p className="text-[10px] text-neutral-600 mt-2">
-          Price sits {fmtNum(t.extension_atr, 1)} ATR above its 20-day mean.
+          Price sits {fmtNum(Math.abs(Number(t.extension_atr)), 1)} ATR {Number(t.extension_atr) >= 0 ? 'above' : 'below'} its 20-day mean.
           {Number(t.extension_atr) >= 2.5 ? ' Extended — chasing here pays the premium.' : ''}
         </p>
       )}
@@ -629,14 +629,14 @@ export default function QuantAnalytics({ analysis, ticker, pick }) {
 
     async function load() {
       // 1) Longer history for stats panels (5y). Fail -> fall back to base 1y.
-      const longData = await safeJson(`/api/analyze/${encodeURIComponent(ticker)}?period=5y`)
+      const longData = await safeJson(`/api/analyze/${encodeURIComponent(ticker)}?period=5y&side=1`)
       if (!cancelled && longData && Array.isArray(longData.chart_data) && longData.chart_data.length > baseChart.length) {
         setLongChart(longData.chart_data)
       }
       await sleep(250)
 
       // 2) SPY benchmark for relative strength (aligned on the base 1y window).
-      const spy = await safeJson(`/api/analyze/SPY?period=1y`)
+      const spy = await safeJson(`/api/analyze/SPY?period=1y&side=1`)
       if (!cancelled && spy && Array.isArray(spy.chart_data)) {
         try {
           const r = relativeSeries(baseChart, spy.chart_data, 'SPY')
@@ -648,7 +648,7 @@ export default function QuantAnalytics({ analysis, ticker, pick }) {
       // 3) Sector ETF (optional).
       const etf = sectorEtf(sector)
       if (etf) {
-        const se = await safeJson(`/api/analyze/${etf}?period=1y`)
+        const se = await safeJson(`/api/analyze/${etf}?period=1y&side=1`)
         if (!cancelled && se && Array.isArray(se.chart_data)) {
           try {
             const sr = relativeSeries(baseChart, se.chart_data, etf)
@@ -665,7 +665,10 @@ export default function QuantAnalytics({ analysis, ticker, pick }) {
       const q = (Number.isFinite(spot) && spot > 0) ? `?price=${encodeURIComponent(spot)}` : ''
       const ex = await safeJson(`/api/analyze-extras/${encodeURIComponent(ticker)}${q}`)
       if (!cancelled && ex && ex.earnings) setEarnings(ex.earnings)
-      if (!cancelled && ex && ex.timing) setTiming(ex.timing)
+      // The entry call shown here is the Analyze record's own (already capped
+      // by the System Decision). The extras read replaces it only when it IS
+      // that record, e.g. after an earnings date tightened the verdict.
+      if (!cancelled && ex && ex.timing && (ex.timing_source === 'record' || !analysis?.timing)) setTiming(ex.timing)
 
       if (!cancelled) setReady(true)
     }
@@ -688,7 +691,7 @@ export default function QuantAnalytics({ analysis, ticker, pick }) {
         <div className="h-px flex-1 bg-neutral-800" />
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <PanelBoundary><EntryTimingPanel t={timing} /></PanelBoundary>
+        <PanelBoundary><EntryTimingPanel t={timing || analysis?.timing || null} /></PanelBoundary>
         <PanelBoundary><MonteCarloPanel closes={statCloses} targets={targets} /></PanelBoundary>
         <PanelBoundary><RelativeStrengthPanel rel={rel} sectorRel={sectorRel} /></PanelBoundary>
         <PanelBoundary><DistributionPanel closes={statCloses} /></PanelBoundary>

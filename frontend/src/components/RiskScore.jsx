@@ -1,5 +1,8 @@
-export default function RiskScore({ risk, signal }) {
+export default function RiskScore({ risk, signal, decision }) {
   if (!risk || !signal) return null
+  // ONE PAGE, ONE VERDICT: when the System Decision exists, the raw technical
+  // read is shown as a small neutral component of it, never as a headline.
+  const hasVerdict = !!decision
 
   const riskColor = risk.score <= 3 ? 'text-green-500' :
     risk.score <= 6 ? 'text-white' :
@@ -18,7 +21,18 @@ export default function RiskScore({ risk, signal }) {
   return (
     <div className="space-y-4">
       {/* Signal Card */}
-      <div className={`rounded-xl p-6 border ${signalBg} ${signalGlow}`}>
+      {hasVerdict && (
+        <div className="rounded-xl p-5 border bg-neutral-900 border-neutral-700">
+          <div className="text-center">
+            <p className="text-[10px] font-bold tracking-[0.2em] uppercase text-neutral-400 mb-2">Technical Component</p>
+            <p className="text-2xl font-black text-neutral-200">{dir || 'Hold'}</p>
+            <p className="text-neutral-500 text-xs mt-2">
+              Chart-only read ({signal.confidence}%). One of five inputs to the System Decision above — not a verdict on its own.
+            </p>
+          </div>
+        </div>
+      )}
+      <div className={`rounded-xl p-6 border ${signalBg} ${signalGlow} ${hasVerdict ? 'hidden' : ''}`}>
         <div className="text-center">
           <p className="text-[10px] font-bold tracking-[0.2em] uppercase text-neutral-400 mb-2">Analysis Signal</p>
           <p className={`text-5xl font-black ${signalColor}`}>{dir || 'Hold'}</p>

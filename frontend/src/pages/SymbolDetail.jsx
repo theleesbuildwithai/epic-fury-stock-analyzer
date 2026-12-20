@@ -97,8 +97,18 @@ function formatPct(v) {
 function PickSummaryCard({ pick, side }) {
   if (!pick) return null
   const isLong = side === 'long'
-  const dirColor = isLong ? 'text-emerald-300' : 'text-rose-300'
-  const dirBg = isLong ? 'from-emerald-950/30 to-emerald-900/10 border-emerald-700/40' : 'from-rose-950/30 to-rose-900/10 border-rose-700/40'
+  // ONE VERDICT: this card speaks with the System Decision and the entry call
+  // shown below it and on the Symbols-to-Buy page. A selected name whose
+  // verdict is not bullish is shown in neutral, never as a green "LONG".
+  const sv = pick.system_verdict || null
+  const grade = pick.timing && pick.timing.ok ? pick.timing.grade : null
+  const buyable = sv ? (grade === 'BUY_NOW' || grade === 'ACCUMULATE') : isLong
+  const bearish = sv ? (sv.ok && (sv.action === 'REDUCE' || sv.action === 'AVOID')) : !isLong
+  const badge = sv ? (sv.ok ? sv.action : (sv.action === 'UNRATED' ? 'UNRATED' : 'GRADING')) : (isLong ? 'LONG' : 'SHORT')
+  const dirColor = buyable ? 'text-emerald-300' : bearish ? 'text-rose-300' : 'text-neutral-200'
+  const dirBg = buyable ? 'from-emerald-950/30 to-emerald-900/10 border-emerald-700/40'
+    : bearish ? 'from-rose-950/30 to-rose-900/10 border-rose-700/40'
+    : 'from-neutral-900/60 to-neutral-900/20 border-neutral-700'
   const [wlState, setWlState] = useState(null) // null | 'added' | 'exists' | 'error'
 
   return (
@@ -108,10 +118,11 @@ function PickSummaryCard({ pick, side }) {
           <div className="flex items-center gap-3">
             <h2 className="text-3xl font-black text-white">{pick.ticker}</h2>
             <span className={`px-2 py-1 rounded text-xs font-bold border ${
-              isLong ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                     : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+              buyable ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                : bearish ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                : 'bg-neutral-800 border-neutral-600 text-neutral-200'
             }`}>
-              {isLong ? 'LONG' : 'SHORT'}
+              {badge}
             </span>
           </div>
           <p className="text-sm text-neutral-400 mt-1">
@@ -221,7 +232,7 @@ function PickSummaryCard({ pick, side }) {
               ? 'Already in your watchlist'
               : wlState === 'error'
               ? 'Could not add — try again'
-              : 'Add to watchlist (buy this pick)'}
+              : (buyable ? 'Add to watchlist (buy this pick)' : 'Add to watchlist (track only — no entry now)')}
           </button>
           <p className="text-[11px] text-neutral-500 mt-2 text-center">
             Adds {pick.ticker} with the entry, stop {formatPrice(pick.stop_loss)} & target {formatPrice(pick.target_price)} above.

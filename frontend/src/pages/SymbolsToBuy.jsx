@@ -25,8 +25,11 @@ function fmtMoney(v) {
   if (v == null || isNaN(v) || !isFinite(v)) return '—'
   return '$' + Number(v).toLocaleString('en-US', { maximumFractionDigits: 0 })
 }
-function confColor(c) {
+function confColor(c, actionable = true) {
   if (c == null) return 'text-neutral-500'
+  // Green means "buy". A pick whose entry call is withheld keeps its
+  // fundamental confidence but does not get the buy colour.
+  if (!actionable) return 'text-neutral-300'
   if (c >= 75) return 'text-emerald-400'
   if (c >= 65) return 'text-neutral-300'
   return 'text-neutral-400'
@@ -193,6 +196,29 @@ function TimingChip({ t }) {
   return (
     <span className={`inline-block text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border ${m.text} ${m.border} ${m.bg}`}>
       {m.label}{t.timing_score != null ? ` ${Math.round(t.timing_score)}` : ''}
+    </span>
+  )
+}
+
+// System Decision chip — the SAME verdict the Analyze page shows for this
+// ticker. The entry call beside it is already capped by this verdict, so the
+// two pages cannot disagree.
+function VerdictChip({ v }) {
+  if (!v) return null
+  if (!v.ok && v.action !== 'UNRATED') {
+    return (
+      <span className="inline-block text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border text-neutral-500 border-neutral-800 bg-neutral-900/40">
+        {v.status === 'REGRADING' ? 'Re-grading' : 'Grading'}
+      </span>
+    )
+  }
+  const a = v.action || 'UNRATED'
+  const tone = (a === 'BUY' || a === 'ACCUMULATE') ? 'text-emerald-400 border-emerald-600/50 bg-emerald-600/10'
+    : (a === 'REDUCE' || a === 'AVOID') ? 'text-rose-400 border-rose-600/50 bg-rose-600/10'
+    : 'text-neutral-300 border-neutral-700 bg-neutral-800/40'
+  return (
+    <span title="System Decision — identical to the Analyze page" className={`inline-block text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border ${tone}`}>
+      Sys {a}
     </span>
   )
 }
@@ -460,6 +486,12 @@ function TimingPanel({ t, stopLoss }) {
       </div>
 
       <p className="text-[11px] text-neutral-300 mb-2">{t.summary}</p>
+      {t.verdict_capped && t.engine_grade && t.engine_grade !== t.grade && (
+        <p className="text-[10px] text-neutral-500 mb-2">
+          Entry call lowered from {timingMeta(t.engine_grade).label} to {m.label} by the System Decision
+          {t.verdict_action ? ` (${t.verdict_action})` : ''} — the same verdict shown on the Analyze page.
+        </p>
+      )}
 
       {caps.length > 0 && (
         <div className="mb-2 space-y-0.5">
@@ -525,7 +557,9 @@ function TimingPanel({ t, stopLoss }) {
 
 // ─── Pick Row ─────────────────────────────────────────────────────────────────
 function PickRow({ p, rank, cash, expanded, onToggle, qhfSig }) {
-  const alloc = calcAlloc(cash, p.entry_price, rank, p.timing?.entry_plan?.size_factor)
+  // Funding follows the system rank, not the current table sort.
+  const alloc = calcAlloc(cash, p.entry_price, p.rank || rank, p.timing?.entry_plan?.size_factor)
+  const actionable = !!(p.timing && p.timing.ok && ['BUY_NOW', 'ACCUMULATE'].includes(p.timing.grade))
   const rrColor = !p.reward_risk_ratio ? 'text-neutral-500'
     : p.reward_risk_ratio >= 3 ? 'text-emerald-400'
     : p.reward_risk_ratio >= 2 ? 'text-neutral-300'
@@ -563,7 +597,7 @@ function PickRow({ p, rank, cash, expanded, onToggle, qhfSig }) {
         {/* Entry + technical entry-timing grade */}
         <div className="col-span-1 text-right">
           <div className="font-mono text-neutral-200 text-xs">{fmtPrice(p.entry_price)}</div>
-          <div className="mt-0.5"><TimingChip t={p.timing} /></div>
+          <div className="mt-0.5 flex flex-wrap gap-1"><TimingChip t={p.timing} /><VerdictChip v={p.system_verdict} /></div>
         </div>
 
         {/* Fund Score */}
@@ -578,7 +612,7 @@ function PickRow({ p, rank, cash, expanded, onToggle, qhfSig }) {
 
         {/* Confidence + QHF alignment */}
         <div className="col-span-1 text-right">
-          <div className={`font-mono text-xs font-bold ${confColor(p.confidence)}`}>
+          <div className={`font-mono text-xs font-bold ${confColor(p.confidence, actionable)}`}>
             {p.confidence != null ? p.confidence + '%' : '—'}
           </div>
           <QHFBadge sig={qhfSig} />
@@ -719,7 +753,7 @@ function PickTable({ picks, cash, quantSignals }) {
         <div>
           <h2 className="text-lg font-bold text-white">Long-Term Fundamental Picks</h2>
           <p className="text-xs text-neutral-500 mt-0.5">
-            {picks.length} picks · {sortCol ? `Sorted by ${sortCol.replace(/[._]/g, ' ')} ${sortDir}` : 'Ranked by fundamental score'} · Click row to expand signals, entry plan and timing · Click ticker to view detail
+            {picks.length} picks · {sortCol ? `Sorted by ${sortCol.replace(/[._]/g, ' ')} ${sortDir}` : 'Ranked by confidence'} · Click row to expand signals, entry plan and timing · Click ticker to view detail
           </p>
         </div>
         <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-300 border border-neutral-600/50 px-2 py-1 rounded">
@@ -916,6 +950,20 @@ export default function SymbolsToBuy() {
       })
       .catch(() => {})
   }, [])
+
+  // While some picks are still waiting for their System Decision, re-read the
+  // list quietly every 30s so the chips fill in without a manual refresh.
+  useEffect(() => {
+    const pending = data && data.ok !== false && data.verdicts && data.verdicts.pending > 0
+    if (!pending) return
+    const id = setTimeout(() => {
+      fetch('/api/symbols-to-buy')
+        .then(r => (r.ok ? r.json() : null))
+        .then(j => { if (j && j.ok !== false) setData(j) })
+        .catch(() => {})
+    }, 30000)
+    return () => clearTimeout(id)
+  }, [data])
 
   // Auto-retry every 45s when picks haven't loaded yet (warming_up / no_picks_yet).
   // Without this, users who land on the page during cold-start see the warming_up

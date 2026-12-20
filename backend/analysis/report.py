@@ -49,6 +49,11 @@ def generate_full_report(ticker: str, period: str = "2y") -> dict:
     lows = [d["low"] for d in history]
     volumes = [d["volume"] for d in history]
     dates = [d["date"] for d in history]
+    # The series exactly as the data source returned it. The entry-timing
+    # engine grades THIS, not the rescaled copy below: if history and the live
+    # quote disagree by more than 5% its price-integrity gate withholds the
+    # entry call instead of grading bars that were stretched to fit.
+    raw_closes = list(closes)
 
     # DATA INTEGRITY SANITY + RESCALE: detect corrupt historical data and
     # normalize bars to the live current price when yfinance returns a
@@ -88,6 +93,10 @@ def generate_full_report(ticker: str, period: str = "2y") -> dict:
                 # with the live quote.  Multiply all OHLC by live/last so the
                 # series is structure-preserving but anchored to today.
                 _scale = live_p / last_close
+                # Work on copies: the fetched bars are shared with the history
+                # cache, and scaling them in place handed the stretched series
+                # to every later caller.
+                history = [dict(_h) for _h in history]
                 closes = [round(c * _scale, 2) for c in closes]
                 highs = [round(h * _scale, 2) for h in highs]
                 lows  = [round(l * _scale, 2) for l in lows]
@@ -204,32 +213,56 @@ def generate_full_report(ticker: str, period: str = "2y") -> dict:
         price_verification = {"status": "UNVERIFIED", "deviation_pct": None,
                               "reference_price": None, "source": "cnbc"}
 
-    # 7c. Earnings proximity — pure local SQLite read (populated by the
-    # analyze-extras endpoint); zero network on the analyze path.
+    # 7c. Earnings proximity — pure local SQLite read; zero network on the
+    # analyze path. The date is normally written by the analyze-extras
+    # endpoint, which runs AFTER this report, so the first verdict for a
+    # ticker used to be blind to an earnings print days away. The quote
+    # payload already fetched above usually carries the next earnings date:
+    # seed the cache from it when the cache has nothing, at zero extra cost.
     try:
-        from predictions.earnings_cache import get_days_until_earnings
+        from predictions.earnings_cache import (
+            get_days_until_earnings, save_next_earnings)
         earnings_days = get_days_until_earnings(ticker)
+        if earnings_days is None:
+            _ned = (info or {}).get("next_earnings_date")
+            if _ned and save_next_earnings(ticker, _ned):
+                earnings_days = get_days_until_earnings(ticker)
     except Exception:
         earnings_days = None
 
+    # 7d. Entry timing — the SAME engine that grades Symbols-to-Buy entries,
+    # run on the history this report is built from. Pure arithmetic, zero
+    # network. None when it cannot be computed.
+    timing_raw = _entry_timing(raw_closes, volumes, dates, info,
+                               news_sentiment, earnings_days)
+
     # 8. Autonomous decision — the single "what to do" verdict combining
-    # technicals, forecast edge, news, geopolitics and fundamentals.
-    # Pure arithmetic over data already in hand; fail-safe to None.
+    # technicals, forecast edge, news, geopolitics, fundamentals and the
+    # entry-timing read. Pure arithmetic over data already in hand.
+    decision, timing = decide_with_timing(
+        info=info,
+        signal=signal,
+        forecast=forecast,
+        news_sentiment=news_sentiment,
+        geo=geo_risk,
+        tariff=tariff_risk,
+        earnings_days=earnings_days,
+        price_check=price_verification,
+        events=event_intel,
+        timing=timing_raw,
+    )
+
+    # The entry guidance beside the hold-duration card must say what the
+    # verdict says. It used to be derived from RSI/EMA alone, so it could read
+    # "Buy at current levels" next to a REDUCE verdict.
     try:
-        from analysis.decision_engine import make_decision
-        decision = make_decision(
-            info=info,
-            signal=signal,
-            forecast=forecast,
-            news_sentiment=news_sentiment,
-            geo=geo_risk,
-            tariff=tariff_risk,
-            earnings_days=earnings_days,
-            price_check=price_verification,
-            events=event_intel,
-        )
+        if isinstance(decision, dict) and decision.get("ok"):
+            _eg = _VERDICT_ENTRY_GUIDANCE.get(decision.get("action"))
+            if _eg and isinstance(hold_duration, dict):
+                hold_duration["technical_entry_guidance"] = hold_duration.get("entry_guidance")
+                hold_duration["entry_guidance"] = _eg
     except Exception:
-        decision = None
+        pass
 
     # Build the chart data (dates + prices + indicators aligned)
     chart_data = []
@@ -259,6 +292,9 @@ def generate_full_report(ticker: str, period: str = "2y") -> dict:
         "price_verification": price_verification,
         "signal": signal,
         "decision": decision,
+        # Entry call, already reconciled with the verdict above. Every page
+        # that shows an entry call for this ticker shows THIS object.
+        "timing": timing,
         "geo_risk": {
             "risk_level": geo_risk.get("risk_level", "LOW"),
             "risk_score": geo_risk.get("risk_score", 0),
@@ -309,7 +345,127 @@ def generate_full_report(ticker: str, period: str = "2y") -> dict:
         },
         "period": period,
         "data_points": len(history),
+        "_schema": REPORT_SCHEMA,
     }
+
+
+# Bumped whenever the verdict rules or the payload contract change, so a
+# report computed by older code is recomputed instead of being served from
+# the day cache beside reports computed under the new rules.
+REPORT_SCHEMA = 2
+
+# Entry wording per verdict — one phrase per action, used by every page.
+_VERDICT_ENTRY_GUIDANCE = {
+    "BUY": "Enter at current levels",
+    "ACCUMULATE": "Scale in on weakness",
+    "HOLD": "Do not add here",
+    "REDUCE": "Trim into strength",
+    "AVOID": "Stand aside — no entry",
+}
+
+
+def decide_with_timing(info=None, signal=None, forecast=None, news_sentiment=None,
+                       geo=None, tariff=None, earnings_days=None, price_check=None,
+                       events=None, timing=None):
+    """The verdict and the entry call, produced together so they cannot disagree.
+
+    Returns (decision, timing_view):
+      decision     decision_engine.make_decision() result, or None on failure
+      timing_view  `timing` reconciled with that decision
+                   (stb_timing.reconcile_with_verdict), or None when no timing
+                   read exists
+    Pure and fail-safe: never raises. A failed decision yields (None, <timing
+    capped as "verdict pending">) — the entry call is withheld, never guessed.
+    """
+    try:
+        from analysis.decision_engine import make_decision
+        decision = make_decision(
+            info=info,
+            signal=signal,
+            forecast=forecast,
+            news_sentiment=news_sentiment,
+            geo=geo,
+            tariff=tariff,
+            timing=timing,
+            earnings_days=earnings_days,
+            price_check=price_check,
+            events=events,
+        )
+    except Exception:
+        decision = None
+    try:
+        from analysis.stb_timing import reconcile_with_verdict
+        timing_view = reconcile_with_verdict(timing, decision)
+    except Exception:
+        timing_view = None
+    return decision, timing_view
+
+
+def _benchmark_closes(last_date):
+    """SPY closes from the quant engine's resident price cache, or None.
+
+    Zero network: only a series already in memory is used, and only when its
+    last bar is the same session as the stock's last bar — a benchmark that
+    ends on a different day would misstate relative strength.
+    """
+    try:
+        import numpy as np
+        import analysis.quant_engine as _qe
+        ent = (getattr(_qe, "_PRICE_DATA_LASTGOOD", None) or {}).get("SPY")
+        df = ent.get("df") if isinstance(ent, dict) else ent
+        if df is None or "Close" not in getattr(df, "columns", []):
+            return None
+        s = df["Close"].dropna()
+        if len(s) < 60:
+            return None
+        if str(s.index[-1])[:10] != str(last_date)[:10]:
+            return None
+        return np.asarray(s.values, dtype=float)
+    except Exception:
+        return None
+
+
+def _entry_timing(closes, volumes, dates, info, news_sentiment, earnings_days):
+    """Entry-timing read for this report's own price history. None on failure."""
+    try:
+        from analysis.stb_timing import compute_timing
+        info = info or {}
+
+        px = None
+        try:
+            _p = float(info.get("current_price") or 0)
+            if 0 < _p < 1_000_000:
+                px = _p
+        except (TypeError, ValueError):
+            px = None
+
+        sector = info.get("sector")
+        if sector in ("N/A", "Unknown", ""):
+            sector = None
+
+        # Stock-specific headline tone -> the label vocabulary the timing
+        # engine's event-risk read expects. Same +/-0.25 line generate_signal
+        # uses; no relevant headlines means no label.
+        news_view = None
+        try:
+            if (news_sentiment or {}).get("stock_headlines"):
+                _s = float(news_sentiment.get("stock_sentiment") or 0.0)
+                news_view = {"sentiment": ("VERY_NEGATIVE" if _s <= -0.5 else
+                                           "NEGATIVE" if _s <= -0.25 else "NEUTRAL")}
+        except (TypeError, ValueError):
+            news_view = None
+
+        return compute_timing(
+            closes,
+            volumes=volumes,
+            benchmark_closes=_benchmark_closes(dates[-1] if dates else None),
+            sector=sector,
+            news=news_view,
+            earnings_days=earnings_days,
+            expected_price=px,
+        )
+    except Exception:
+        return None
 
 
 def generate_signal(closes, rsi, macd, trend, volume_analysis,
@@ -401,15 +557,25 @@ def generate_signal(closes, rsi, macd, trend, volume_analysis,
         reasons.append("Mild downtrend pressure")
 
     # --- Technical Factor 5: Volume confirmation ---
+    # Heavy volume confirms the move the PRICE made that session. It used to
+    # add a point in whichever direction the score already leaned, so a
+    # high-volume selloff in an oversold name was counted as bullish
+    # confirmation and a high-volume breakout in an overbought one as bearish.
     if volume_analysis.get("unusual_volume"):
-        if score > 0:
+        _day_move = 0.0
+        try:
+            if len(closes) >= 2 and float(closes[-2]) > 0:
+                _day_move = float(closes[-1]) / float(closes[-2]) - 1.0
+        except (TypeError, ValueError):
+            _day_move = 0.0
+        if _day_move > 0:
             score += 1
-            reasons.append("Unusual high volume confirms bullish move")
-        elif score < 0:
+            reasons.append("Unusual volume on an up session — buyers in control")
+        elif _day_move < 0:
             score -= 1
-            reasons.append("Unusual high volume confirms bearish pressure")
+            reasons.append("Unusual volume on a down session — distribution")
         else:
-            reasons.append("Unusual volume — big move incoming")
+            reasons.append("Unusual volume with no price change — watch for a break")
 
     vol_trend = volume_analysis.get("volume_trend", "stable")
     if vol_trend == "increasing" and score > 0:

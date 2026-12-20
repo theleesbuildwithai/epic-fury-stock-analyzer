@@ -47,7 +47,7 @@ def _num(v, default=None):
     """Safe float: returns default on None/NaN/garbage."""
     try:
         f = float(v)
-        if f != f:  # NaN
+        if f != f or f in (float("inf"), float("-inf")):  # NaN / inf
             return default
         return f
     except (TypeError, ValueError):
@@ -201,10 +201,11 @@ def _score_fundamental(info):
             score -= 8
             risks.append(f"Near 52-week lows ({pos * 100:.0f}% of range)")
 
+    # The quote feed reports the yield in percent (0.74 = 0.74%). The old
+    # "below 1 means a fraction" guess turned every sub-1% yielder into a
+    # 26-92% payer and awarded the bonus. Implausible yields are ignored.
     dy = _num(inf.get("dividend_yield"), 0.0) or 0.0
-    if 0 < dy < 1:  # yfinance returns fraction
-        dy *= 100
-    if dy >= 2.5:
+    if 2.5 <= dy <= 25:
         score += 4
         drivers.append(f"Pays {dy:.1f}% dividend")
 
@@ -224,6 +225,47 @@ def _score_fundamental(info):
 # ─────────────────────────────────────────────────────────────────────────────
 # Per-stock decision
 # ─────────────────────────────────────────────────────────────────────────────
+
+_TIMING_GRADES = ("BUY_NOW", "ACCUMULATE", "WAIT", "AVOID")
+# Horizons (calendar days) a new position is expected to live through.
+_HEADWIND_HORIZONS = (7, 14, 30, 60, 90)
+_EDGE_DOWN = 45.0  # same "edge down" line the forecast panel draws
+
+
+def _forecast_headwind(forecast):
+    """One-line reason when the price projection argues against a new entry.
+
+    Returns "" when there is no headwind or no usable forecast (missing data is
+    never treated as a headwind). Triggers on either:
+      * the 30-day probability of a gain is below 50% (median projection down)
+      * any horizon out to 90 days reads "edge down" (<= 45% probability up)
+    """
+    rows = _dict(forecast).get("forecasts")
+    if not isinstance(rows, (list, tuple)):
+        return ""
+    probs = {}
+    for fc in rows:
+        if not isinstance(fc, dict):
+            continue
+        d = _num(fc.get("days"))
+        p = _num(fc.get("prob_up"))
+        if d is None or p is None or not (0.0 <= p <= 100.0):
+            continue
+        probs[int(d)] = p
+    worst_days, worst_p = None, None
+    for d in _HEADWIND_HORIZONS:
+        p = probs.get(d)
+        if p is not None and (worst_p is None or p < worst_p):
+            worst_days, worst_p = d, p
+    if worst_p is not None and worst_p <= _EDGE_DOWN:
+        return (f"{worst_days}-day projection reads edge down ({worst_p:.0f}% probability "
+                f"of a gain) — new entries withheld")
+    p30 = probs.get(30)
+    if p30 is not None and p30 < 50.0:
+        return (f"30-day projection is negative ({p30:.0f}% probability of a gain) — "
+                f"new entries withheld")
+    return ""
+
 
 def _event_tilt(events):
     """Bounded tilt from event intelligence (outages, threats, IPOs...).
@@ -251,7 +293,15 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
 
     All inputs optional; missing inputs score neutral (50). Returns a dict:
       action, conviction, stance, score, components{}, drivers[], risks[],
-      instruction, ok, earnings_blackout, earnings_days
+      instruction, ok, earnings_blackout, earnings_days, base_action,
+      timing_grade
+
+    `timing` is a stb_timing.compute_timing() result. Together with
+    stb_timing.reconcile_with_verdict() it guarantees the verdict and the
+    entry call shown beside it can never contradict each other:
+      BUY            only with a BUY_NOW entry read (or no graded read at all)
+      ACCUMULATE     entry read ACCUMULATE or WAIT
+      HOLD/REDUCE/AVOID   no new entry
     """
     # FAIL CLOSED — no usable price means no verdict.
     px = _num((info or {}).get("current_price"))
@@ -268,6 +318,8 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
             "instruction": _ACTION_INSTRUCTIONS["UNRATED"],
             "earnings_blackout": False,
             "earnings_days": None,
+            "base_action": "UNRATED",
+            "timing_grade": None,
         }
 
     # FAIL CLOSED — two independent sources disagree on the price itself.
@@ -292,6 +344,8 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
             "instruction": _ACTION_INSTRUCTIONS["UNRATED"],
             "earnings_blackout": False,
             "earnings_days": None,
+            "base_action": "UNRATED",
+            "timing_grade": None,
         }
 
     sector = (info or {}).get("sector")
@@ -324,10 +378,14 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
     drivers = t_dr + f_dr + n_dr + m_dr + u_dr
     risks = t_rk + f_rk + n_rk + m_rk + u_rk
 
-    # Entry-timing veto/boost from the STB timing engine when available.
+    # Entry-timing read from the STB timing engine when available. Only a
+    # graded read (ok=True, one of the four grades) is ever consumed — a
+    # withheld/UNRATED timing result is ignored, never treated as a veto.
     timing_grade = None
     if isinstance(timing, dict) and timing.get("ok"):
-        timing_grade = (timing.get("grade") or "").upper()
+        _g = str(timing.get("grade") or "").upper()
+        if _g in _TIMING_GRADES:
+            timing_grade = _g
 
     if composite >= _BUY_NOW:
         action = "BUY"
@@ -339,27 +397,58 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
         action = "REDUCE"
     else:
         action = "AVOID"
+    base_action = action
 
-    # Vetoes — capital preservation outranks the composite.
-    level = _label(geo, "risk_level", "LOW") or "LOW"
-    if level == "CRITICAL" and action == "BUY":
-        action = "ACCUMULATE"
-        risks.append("BUY capped to ACCUMULATE: geopolitical risk is CRITICAL")
-    if timing_grade == "AVOID" and action in ("BUY", "ACCUMULATE"):
-        action = "HOLD"
-        risks.append("Entry timing engine reads AVOID — new entries withheld")
-    elif timing_grade == "BUY_NOW" and action == "ACCUMULATE":
+    # Guard lines (vetoes, caps, evidence warnings) are collected separately
+    # and listed FIRST, so the reason an action was cut can never be pushed
+    # off the end of the six-line risk list by lower-value component notes.
+    guards = []
+
+    # ── Rule order: the one promotion first, then every cap. ────────────────
+    # A cap applied after the promotion cannot be undone by it, so capital
+    # preservation always has the last word.
+    #
+    # 1. Timing confirmation (the only promotion): a constructive composite
+    #    with a clean entry becomes BUY.
+    if timing_grade == "BUY_NOW" and action == "ACCUMULATE":
         action = "BUY"
         drivers.append("Entry timing engine confirms BUY NOW")
 
-    # Earnings blackout — a known binary event inside 7 days gates new entries.
+    # 2. Timing caps. BUY means "enter at current levels", so it requires the
+    #    timing engine to agree; anything less is at most a scale-in, and a
+    #    hostile entry read withholds new entries altogether.
+    if timing_grade == "AVOID" and action in ("BUY", "ACCUMULATE"):
+        action = "HOLD"
+        guards.append("Entry timing engine reads AVOID — new entries withheld")
+    elif timing_grade in ("WAIT", "ACCUMULATE") and action == "BUY":
+        action = "ACCUMULATE"
+        guards.append(
+            "BUY capped to ACCUMULATE: entry timing reads "
+            + ("WAIT — scale in on weakness, do not chase" if timing_grade == "WAIT"
+               else "ACCUMULATE — scale in, full size not confirmed"))
+
+    # 3. Geopolitical cap.
+    level = _label(geo, "risk_level", "LOW") or "LOW"
+    if level == "CRITICAL" and action == "BUY":
+        action = "ACCUMULATE"
+        guards.append("BUY capped to ACCUMULATE: geopolitical risk is CRITICAL")
+
+    # 4. Forecast headwind. The system never issues a bullish verdict against
+    #    its own price projection: a negative 30-day median, or an outright
+    #    "edge down" read at any horizon out to 90 days, withholds new entries.
+    headwind = _forecast_headwind(forecast)
+    if headwind and action in ("BUY", "ACCUMULATE"):
+        action = "HOLD"
+        guards.append(headwind)
+
+    # 5. Earnings blackout — a known binary event inside 7 days gates new entries.
     earnings_blackout = False
     ed = _num(earnings_days)
     ed = int(ed) if ed is not None and ed >= 0 else None
     if ed is not None and ed <= 7 and action in ("BUY", "ACCUMULATE"):
         action = "HOLD"
         earnings_blackout = True
-        risks.append(f"Earnings in {ed}d — binary event; new entries withheld until the print clears")
+        guards.append(f"Earnings in {ed}d — binary event; new entries withheld until the print clears")
 
     stance = ("BULLISH" if composite >= _ACCUMULATE
               else "BEARISH" if composite < _HOLD_FLOOR
@@ -376,15 +465,25 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
     spread = max(comp_scores) - min(comp_scores)
     if spread >= 45:
         conviction = _clamp(round(conviction * 0.65), 5, 97)
-        risks.append(f"Evidence split — component scores span {spread:.0f} points; conviction reduced")
+        guards.append(f"Evidence split — component scores span {spread:.0f} points; conviction reduced")
     # Cross-source tolerance band — sources differ but not enough to withhold.
     if pc_status == "TOLERANCE":
         dev = _num(pc.get("deviation_pct"))
         conviction = _clamp(round(conviction * 0.8), 5, 97)
-        risks.append(
+        guards.append(
             "Price sources differ by "
             + (f"{dev:.1f}%" if dev is not None else "3-10%")
             + " — verdict stands, conviction reduced")
+    risks = guards + risks
+
+    # A bullish read that a guard cut to HOLD is not "no edge either way":
+    # say that the setup is constructive and why the entry is withheld.
+    vetoed = bool(action == "HOLD" and base_action in ("BUY", "ACCUMULATE"))
+    instruction = _ACTION_INSTRUCTIONS[action]
+    if vetoed:
+        instruction = ("Constructive read, entry withheld. Hold existing exposure; "
+                       "do not add until the guard listed first under risks clears.")
+        conviction = min(conviction, 50)
 
     return {
         "ok": True,
@@ -401,10 +500,43 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
         },
         "drivers": drivers[:6],
         "risks": risks[:6],
-        "instruction": _ACTION_INSTRUCTIONS[action],
+        "instruction": instruction,
+        "vetoed": vetoed,
         "earnings_blackout": earnings_blackout,
         "earnings_days": ed,
+        # What the composite alone said, and the entry-timing grade that was
+        # consumed (None = no graded timing read was available).
+        "base_action": base_action,
+        "timing_grade": timing_grade,
     }
+
+
+def apply_earnings_gate(decision, earnings_days):
+    """Post-hoc earnings blackout for a verdict computed before the earnings
+    date was known. Pure: returns the SAME object when nothing changes, else a
+    gated copy. Only ever lowers BUY/ACCUMULATE to HOLD. Never raises."""
+    try:
+        if not isinstance(decision, dict) or not decision.get("ok"):
+            return decision
+        ed = _num(earnings_days)
+        if ed is None or ed < 0 or ed > 7:
+            return decision
+        if decision.get("action") not in ("BUY", "ACCUMULATE"):
+            return decision
+        ed = int(ed)
+        out = dict(decision)
+        out["action"] = "HOLD"
+        out["earnings_blackout"] = True
+        out["earnings_days"] = ed
+        out["vetoed"] = True
+        out["conviction"] = min(int(_num(decision.get("conviction"), 50) or 50), 50)
+        out["instruction"] = ("Constructive read, entry withheld. Hold existing exposure; "
+                              "do not add until the guard listed first under risks clears.")
+        note = f"Earnings in {ed}d — binary event; new entries withheld until the print clears"
+        out["risks"] = ([note] + [r for r in (decision.get("risks") or []) if r != note])[:6]
+        return out
+    except Exception:
+        return decision
 
 
 # ─────────────────────────────────────────────────────────────────────────────

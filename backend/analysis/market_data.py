@@ -62,6 +62,38 @@ def _download_recent(ticker: str, period: str = "5d"):
         return None
 
 
+def _next_earnings_from_info(info, today=None):
+    """Earliest upcoming earnings date in a Yahoo quote payload, or None.
+
+    Yahoo reports the date as epoch seconds under earningsTimestampStart /
+    earningsTimestamp / earningsTimestampEnd (a window until the company
+    confirms, then all three agree). A past timestamp is the previous report
+    and is ignored; anything more than 200 days out is treated as garbage.
+    Pure, never raises.
+    """
+    try:
+        if not isinstance(info, dict):
+            return None
+        base = today or datetime.utcnow().date()
+        best = None
+        for key in ("earningsTimestampStart", "earningsTimestamp", "earningsTimestampEnd"):
+            raw = info.get(key)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                continue
+            if raw != raw or raw <= 0:  # NaN or non-positive
+                continue
+            try:
+                d = datetime.utcfromtimestamp(float(raw)).date()
+            except (OverflowError, OSError, ValueError):
+                continue
+            ahead = (d - base).days
+            if 0 <= ahead <= 200 and (best is None or d < best):
+                best = d
+        return best.isoformat() if best else None
+    except Exception:
+        return None
+
+
 def get_stock_info(ticker: str) -> dict:
     """Get basic info about a stock (name, price, market cap, etc.)."""
 
@@ -167,6 +199,10 @@ def get_stock_info(ticker: str) -> dict:
             "dividend_yield": info.get("dividendYield", 0),
             "beta": info.get("beta", 0),
             "currency": info.get("currency", "USD"),
+            # Next scheduled earnings date (YYYY-MM-DD) when the quote payload
+            # carries one, else None. Lets the analyze path apply its earnings
+            # gate on the very first verdict, with no extra request.
+            "next_earnings_date": _next_earnings_from_info(info),
         }
 
     return _get_cached(f"info_{ticker}", fetch)

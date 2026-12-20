@@ -6044,7 +6044,9 @@ def analyze_watchlist_stock(symbol: str) -> dict:
             _tq = multi_source_quote_batch([symbol]) or {}
             _tqd = _tq.get(symbol) or _tq.get(symbol.upper()) or {}
             _tpx = _tqd.get("price")
-            if _tpx and float(_tpx) > 0:
+            # A last-resort cache price of unknown age is not a live quote: it
+            # must never overwrite the real last bar or validate a signal.
+            if _tpx and float(_tpx) > 0 and not _tqd.get("_stale"):
                 _trusted_px = float(_tpx)
             _tpv = _tqd.get("prev_close")
             if _tpv and float(_tpv) > 0:
@@ -6248,13 +6250,13 @@ def analyze_watchlist_stock(symbol: str) -> dict:
                     _age = time.time() - _lg["time"]
                     _prev_px = _lg["data"].get("price")
                     if (_age < _QUANT_STALE_GOOD_TTL and _prev_px and _prev_px > 0
-                            and abs(float(_trusted_px) - _prev_px) / _prev_px <= 0.10):
+                            and abs(float(_trusted_px) - _prev_px) / _prev_px <= 0.08):
                         import copy as _copy
                         _reused = _copy.deepcopy(_lg["data"])
                         _reused["price"] = round(float(_trusted_px), 2)
                         _reused["data_quality"] = "stale_reused"
                         _reused["note"] = (
-                            "Live price feed briefly unavailable — showing the last "
+                            "Current price series failed validation — showing the last "
                             "validated signal, re-anchored to the live quote "
                             f"({int(_age // 60)} min old).")
                         logger.warning(
@@ -6393,11 +6395,16 @@ def analyze_watchlist_stock(symbol: str) -> dict:
         momentum = (ret_20d * 0.6 + ret_60d * 0.4)
 
         # RSI-14
+        # Average gain and average loss over ALL 14 changes. Averaging gains
+        # over up-days only (and losses over down-days only) ignored how many
+        # days were up, so 13 up days and one down day could read "oversold".
         deltas = np.diff(closes[-15:])
-        gains = np.mean([d for d in deltas if d > 0]) if any(d > 0 for d in deltas) else 0.001
-        losses = np.mean([abs(d) for d in deltas if d < 0]) if any(d < 0 for d in deltas) else 0.001
-        rs = gains / losses if losses > 0 else 100
-        rsi14 = 100 - (100 / (1 + rs))
+        _avg_gain = float(np.clip(deltas, 0, None).sum()) / max(1, len(deltas))
+        _avg_loss = float(np.clip(-deltas, 0, None).sum()) / max(1, len(deltas))
+        if _avg_loss <= 0:
+            rsi14 = 100.0 if _avg_gain > 0 else 50.0
+        else:
+            rsi14 = 100 - (100 / (1 + _avg_gain / _avg_loss))
 
         # RSI-2 (mean reversion signal)
         deltas2 = np.diff(closes[-3:])
@@ -6520,7 +6527,11 @@ def analyze_watchlist_stock(symbol: str) -> dict:
             # Penalize sectors the AI has learned are weak
             sector_penalty = mistake_adj.get("sector_penalties", {}).get(sector, 0)
             if sector_penalty:
-                score += sector_penalty / 5  # Scale down for single-stock scoring
+                # A sector "confidence penalty" learned from paper trades (in
+                # either direction) used to be subtracted from the SCORE: -3
+                # points against a SELL bar of -4.5, enough to turn a HOLD into
+                # a STRONG SELL on a holding with nothing wrong with it. It no
+                # longer moves the direction of any signal.
                 learning_applied = True
             # Cap confidence if overconfidence detected
             if mistake_adj.get("confidence_cap", 95) < 95:
@@ -7177,6 +7188,16 @@ def _stb_fetch_fundamentals_multi(sym: str):
                     fields[fk] = _stb_valid(fk, v)
 
     return fields
+
+
+def _de_ratio(v):
+    """Yahoo reports debt/equity in percent (33.0 = 0.33x). Picks carry the
+    ratio, which is what every page's leverage thresholds expect."""
+    try:
+        f = float(v)
+        return round(f / 100.0, 2) if f == f and abs(f) != float("inf") else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _enrich_stb_fundamentals(picks: list) -> None:
@@ -7923,7 +7944,7 @@ def generate_fundamental_picks(force: bool = False) -> dict:
                 "revenue_growth_pct": (_stb_fundamentals.get(ticker) or {}).get("revenue_growth"),
                 "earnings_growth_pct": (_stb_fundamentals.get(ticker) or {}).get("earnings_growth"),
                 "profit_margin_pct": (_stb_fundamentals.get(ticker) or {}).get("profit_margins"),
-                "debt_equity": (_stb_fundamentals.get(ticker) or {}).get("debt_equity"),
+                "debt_equity": _de_ratio((_stb_fundamentals.get(ticker) or {}).get("debt_equity")),
                 "momentum_12m_pct": round(momentum, 1),
                 "volatility_60d_pct": round(vol_60d, 1) if _fm.isfinite(vol_60d) else None,
                 "reasons": reasons[:5] or ["Quant quality + long-term momentum pick"],
@@ -7963,7 +7984,7 @@ def generate_fundamental_picks(force: bool = False) -> dict:
                 pick["revenue_growth_pct"] = _fd.get("revenue_growth")
                 pick["earnings_growth_pct"] = _fd.get("earnings_growth")
                 pick["profit_margin_pct"] = _fd.get("profit_margins")
-                pick["debt_equity"] = _fd.get("debt_equity")
+                pick["debt_equity"] = _de_ratio(_fd.get("debt_equity"))
                 # AQR quality bonus applied on top of price-history score
                 _qb = _quality_bonus(_fd)
                 if _qb != 0.0:
@@ -8301,6 +8322,8 @@ def generate_fundamental_picks(force: bool = False) -> dict:
                     _np2 = _qd.get("price") if isinstance(_qd, dict) else _qd
                     if not _np2 or float(_np2) <= 0:
                         continue
+                    if isinstance(_qd, dict) and _qd.get("_stale"):
+                        continue  # last-resort cache price of unknown age
                     _np2 = round(float(_np2), 2)
                     _old2 = float(_pick.get("price", 0) or 0)
                     # multi_source is authoritative — always accept valid prices.
@@ -8502,7 +8525,8 @@ def generate_fundamental_picks(force: bool = False) -> dict:
     _cache_write_time = (
         now_ts - (_FUNDAMENTAL_PICKS_CACHE_TTL - 300) if _is_cold_start else now_ts
     )
-    _quant_cache["fundamental_picks"] = {"data": result, "time": _cache_write_time}
+    _quant_cache["fundamental_picks"] = {"data": result, "time": _cache_write_time,
+                                         "built_at": now_ts}
     if _is_cold_start:
         logger.warning("STB COLD-START: cache written with 5-min TTL — will re-scan when quant warms up")
     logger.warning(

@@ -146,7 +146,8 @@ function EarningsCalendar({ data, loading, onRetry }) {
 
   const ageH = payloadAgeHours(data?.generated_at)
   const warming = data?.cache_status === 'warming'
-  const stale = warming || (isNum(ageH) && ageH > STALE_HOURS)
+  // No payload, or a payload with no readable timestamp, is NOT a clear window.
+  const stale = !data || warming || !isNum(ageH) || ageH > STALE_HOURS
 
   return (
     <div className="bg-neutral-900/40 border border-neutral-800/60 rounded-xl overflow-hidden">

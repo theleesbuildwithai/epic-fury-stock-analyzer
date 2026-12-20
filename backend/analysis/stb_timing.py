@@ -117,10 +117,12 @@ import numpy as np
 
 __all__ = [
     "compute_timing",
+    "reconcile_with_verdict",
     "assess_event_risk",
     "check_price_integrity",
     "GRADE_ORDER",
     "SIGNAL_WEIGHTS",
+    "VERDICT_GRADE_CAP",
 ]
 
 # Ordered worst -> best so callers can sort or compare grades.
@@ -654,7 +656,8 @@ def _sig_pullback(c):
     r2, ma50 = _rsi(c, 2), _sma(c, 50)
     if r2 is None or ma50 is None:
         return None
-    if float(c[-1]) > ma50:
+    above_50d = bool(float(c[-1]) > float(ma50))
+    if above_50d:
         if r2 <= 15:
             p, state, lab = 1.0, "BULL", "deep pullback in uptrend — prime entry"
         elif r2 <= 40:
@@ -673,7 +676,7 @@ def _sig_pullback(c):
         else:
             p, state, lab = 0.25, "BEAR", "bounce into a downtrend"
     return {"p": p, "state": state, "detail": f"RSI(2) {r2:.0f} — {lab}",
-            "value": _r(r2, 1)}
+            "value": _r(r2, 1), "above_50d": above_50d}
 
 
 def _sig_near_52w_high(c):
@@ -717,7 +720,8 @@ def _sig_trend_quality(c):
         state = "BEAR" if r2 >= 0.3 else "NEUTRAL"
         lab = "persistent downtrend" if r2 >= 0.6 else "drifting lower"
     return {"p": _clamp(p, 0.0, 1.0), "state": state,
-            "detail": f"40d R2 {r2:.2f} — {lab}", "value": _r(r2)}
+            "detail": f"40d R2 {r2:.2f} — {lab}", "value": _r(r2),
+            "slope_up": bool(slope > 0)}
 
 
 def _sig_rel_strength(c, bench):
@@ -962,6 +966,25 @@ def _apply_grade_caps(grade, computed):
         caps.append(("ACCUMULATE", f"Gap-prone: {gap:.0f}% of sessions moved >5% — "
                                    f"a stop cannot be relied on"))
 
+    # Roll-over guard. This engine exists to buy PULLBACKS INSIDE AN UPTREND.
+    # Many of its readings are risk-hygiene reads that score well by default on
+    # a quiet tape (not extended, support nearby, compressed volatility), so a
+    # name sliding gently through its 50-day average could still average out to
+    # BUY_NOW while its own trend signals said "bounce into a downtrend".
+    # A weighted average must not overrule the premise of the trade:
+    #   * below the 50-day AND the 40-day regression is falling -> WAIT
+    #   * below the 50-day (trend not yet falling)              -> ACCUMULATE
+    # Only an explicit False triggers; a missing signal never does.
+    above_50d = (computed.get("pullback") or {}).get("above_50d")
+    slope_up = (computed.get("trend_quality") or {}).get("slope_up")
+    if above_50d is False:
+        if slope_up is False:
+            caps.append(("WAIT", "Below the 50-day average with a falling 40-day trend — "
+                                 "a bounce inside a downtrend, not a pullback"))
+        else:
+            caps.append(("ACCUMULATE", "Price is below its 50-day average — trend support "
+                                       "is not confirmed, so no full-size entry"))
+
     if not caps:
         return grade, []
 
@@ -972,6 +995,25 @@ def _apply_grade_caps(grade, computed):
     capped = GRADE_ORDER[cap_idx]
     reasons = [r for g, r in caps if GRADE_ORDER.index(g) <= cap_idx]
     return capped, reasons
+
+
+# One wording per grade, shared by compute_timing and reconcile_with_verdict so
+# the two can never describe the same grade differently. The BUY_NOW line is
+# true by construction: the caps above guarantee a BUY_NOW name is above its
+# 50-day average and not extended, and the entry plan always carries a stop.
+_GRADE_SUMMARY = {
+    "BUY_NOW": "Technically clean entry — above the 50-day trend, not extended, risk defined.",
+    "ACCUMULATE": "Acceptable entry — scale in rather than taking full size.",
+    "WAIT": "Fundamentally sound but technically poor entry — wait for a better price.",
+    "AVOID": "Short-term technicals are hostile — high risk of an immediate drawdown.",
+}
+_PLAN_SIZE = {"BUY_NOW": 1.0, "ACCUMULATE": 0.6, "WAIT": 0.3, "AVOID": 0.0}
+_PLAN_NOTE = {
+    "BUY_NOW": "Full size. Entry zone is where risk/reward is best.",
+    "ACCUMULATE": "Scale in — roughly 60% now, add on a pullback to the zone.",
+    "WAIT": "Work a limit order in the zone. Do not chase at the market.",
+    "AVOID": "No entry today. Revisit when the technicals repair.",
+}
 
 
 # Highest score_tilt permitted within each grade band. When a cap demotes a
@@ -1004,14 +1046,16 @@ def _build_entry_plan(c, grade):
 
         # Ideal entry: the 20-day mean, or half an ATR below spot when price is
         # already at/below the mean. Never quote an entry above the last price.
+        # An extended name's zone therefore sits down at the mean, away from
+        # the market ("do not chase"); only a BUY_NOW zone reaches spot.
         # Round DOWN rather than to-nearest: rounding up by a cent would print
         # an "ideal entry" above spot, which is not an entry, it is a chase.
         def _floor2(x):
             return math.floor(x * 100.0) / 100.0
 
-        ideal = _floor2(min(px, max(ma20, px - 0.5 * atr)))
+        ideal = max(0.01, _floor2(min(ma20, px - 0.5 * atr)))
         zone_lo = max(0.01, _floor2(ideal - 0.5 * atr))
-        zone_hi = _floor2(min(px, ideal + 0.5 * atr))
+        zone_hi = _floor2(px if grade == "BUY_NOW" else min(px, ideal + 0.5 * atr))
         if zone_hi < zone_lo:
             zone_lo, zone_hi = zone_hi, zone_lo
 
@@ -1026,8 +1070,7 @@ def _build_entry_plan(c, grade):
         stop = min(sup * 0.985, atr_stop) if sup else atr_stop
         stop = max(0.01, min(stop, px * 0.95))
 
-        size_factor = {"BUY_NOW": 1.0, "ACCUMULATE": 0.6,
-                       "WAIT": 0.3, "AVOID": 0.0}.get(grade, 0.5)
+        size_factor = _PLAN_SIZE.get(grade, 0.5)
 
         return {
             "ideal_entry": ideal,
@@ -1036,12 +1079,7 @@ def _build_entry_plan(c, grade):
             "structural_stop": round(stop, 2),
             "stop_pct": round((px - stop) / px * 100.0, 1),
             "size_factor": size_factor,
-            "note": {
-                "BUY_NOW": "Full size. Entry zone is where risk/reward is best.",
-                "ACCUMULATE": "Scale in — roughly 60% now, add on a pullback to the zone.",
-                "WAIT": "Work a limit order in the zone. Do not chase at the market.",
-                "AVOID": "No entry today. Revisit when the technicals repair.",
-            }.get(grade, "Scale in."),
+            "note": _PLAN_NOTE.get(grade, "Scale in."),
         }
     except Exception:
         return None
@@ -1217,12 +1255,7 @@ def compute_timing(closes, volumes=None, benchmark_closes=None, sector=None,
         # is fine.
         signals.sort(key=lambda s: (s["score"], -s["weight"]))
 
-        summary = {
-            "BUY_NOW": "Technically clean entry — trend, extension and momentum align.",
-            "ACCUMULATE": "Acceptable entry — scale in rather than taking full size.",
-            "WAIT": "Fundamentally sound but technically poor entry — wait for a better price.",
-            "AVOID": "Short-term technicals are hostile — high risk of an immediate drawdown.",
-        }[grade]
+        summary = _GRADE_SUMMARY[grade]
         if cap_reasons:
             summary += " " + cap_reasons[0] + "."
         if ev["level"] in ("ELEVATED", "HIGH"):
@@ -1250,3 +1283,159 @@ def compute_timing(closes, volumes=None, benchmark_closes=None, sector=None,
         }
     except Exception as e:  # pragma: no cover — contract is "never raises"
         return _empty(f"error:{type(e).__name__}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Verdict reconciliation — one entry call per ticker, on every page
+# ─────────────────────────────────────────────────────────────────────────────
+# The decision engine (analysis.decision_engine) is the single verdict
+# authority. This engine grades ENTRY QUALITY. Shown unreconciled, the pair can
+# say "BUY NOW" and "HOLD" about the same stock on the same day, which is a
+# contradiction nobody can act on.
+#
+# reconcile_with_verdict() is the ONLY place the two are combined for display.
+# It can make the entry call more cautious, never more bullish than the verdict:
+#
+#     System Decision     highest entry grade allowed
+#     BUY                 BUY_NOW
+#     ACCUMULATE          ACCUMULATE
+#     HOLD                WAIT
+#     REDUCE / AVOID      AVOID
+#     (no verdict yet)    WAIT      — fail closed, never guess
+VERDICT_GRADE_CAP = {
+    "BUY": "BUY_NOW",
+    "ACCUMULATE": "ACCUMULATE",
+    "HOLD": "WAIT",
+    "REDUCE": "AVOID",
+    "AVOID": "AVOID",
+}
+_VERDICT_MISSING_CAP = "WAIT"
+_GRADE_LABEL = {"BUY_NOW": "Buy Now", "ACCUMULATE": "Accumulate",
+                "WAIT": "Wait", "AVOID": "Avoid"}
+
+
+def _verdict_action(decision):
+    """The graded System Decision action, or None when there is no verdict."""
+    if not isinstance(decision, dict) or not decision.get("ok"):
+        return None
+    a = decision.get("action")
+    if isinstance(a, str) and a.upper() in VERDICT_GRADE_CAP:
+        return a.upper()
+    return None
+
+
+def reconcile_with_verdict(timing, decision):
+    """Return the entry-timing read as it may be SHOWN beside a System Decision.
+
+    Pure. Never raises, never mutates its inputs. `timing` is a compute_timing()
+    result (or None); `decision` is a decision_engine.make_decision() result, or
+    None when the verdict has not been computed yet.
+
+    The result is a copy of `timing` with:
+      grade           the entry call after the verdict cap (never above the cap)
+      engine_grade    what the timing engine graded on its own
+      verdict_action  the System Decision it was reconciled with (None = pending)
+      verdict_capped  True when the verdict lowered the grade
+      verdict_note    one line saying why ("" when the verdict permits the grade)
+      summary, entry_plan.size_factor, entry_plan.note   restated to match
+    `grade_caps` stays purely technical: a verdict cap is reported through
+    verdict_note, not there. A non-dict `timing` is returned unchanged.
+    """
+    if not isinstance(timing, dict):
+        return timing
+    try:
+        # Re-entrant: an already-reconciled read is first restored to what the
+        # timing engine said, so reconciling twice (or against a new verdict)
+        # gives the same answer as reconciling once.
+        if "engine_grade" in timing:
+            timing = dict(timing)
+            timing["grade"] = timing.get("engine_grade")
+            if "engine_summary" in timing:
+                timing["summary"] = timing.get("engine_summary")
+            _p = timing.get("entry_plan")
+            if isinstance(_p, dict) and timing.get("grade") in GRADE_ORDER:
+                _p = dict(_p)
+                _p["size_factor"] = _PLAN_SIZE.get(timing["grade"], 0.5)
+                _p["note"] = _PLAN_NOTE.get(timing["grade"], "Scale in.")
+                timing["entry_plan"] = _p
+        out = dict(timing)
+        out["grade_caps"] = list(timing.get("grade_caps") or [])
+        plan = timing.get("entry_plan")
+        out["entry_plan"] = dict(plan) if isinstance(plan, dict) else plan
+
+        action = _verdict_action(decision)
+        withheld = isinstance(decision, dict) and not decision.get("ok")
+        grade = timing.get("grade")
+        out["engine_grade"] = grade
+        out["engine_summary"] = timing.get("summary")
+        out["verdict_action"] = action
+        out["verdict_capped"] = False
+        out["verdict_note"] = ""
+
+        # UNRATED: the timing engine issued no entry call, so there is nothing
+        # for the verdict to cap.
+        if not timing.get("ok") or grade not in GRADE_ORDER:
+            return out
+
+        cap = VERDICT_GRADE_CAP.get(action, _VERDICT_MISSING_CAP)
+        binding = GRADE_ORDER.index(cap) < GRADE_ORDER.index(grade)
+        final = cap if binding else grade
+        bullish = action in ("BUY", "ACCUMULATE")
+
+        if action is None and withheld:
+            note = ("System verdict withheld — price data failed the integrity "
+                    "checks, so no entry call is issued")
+        elif action is None:
+            note = ("System verdict pending — the entry call is withheld until "
+                    "the decision engine has graded this name")
+        elif action == "HOLD":
+            note = ("System verdict HOLD — the decision engine sees no edge, so "
+                    "no new entry until it turns constructive")
+        elif action in ("REDUCE", "AVOID"):
+            note = (f"System verdict {action} — the decision engine is against "
+                    f"this name, so no entry")
+        elif action == "ACCUMULATE":
+            note = ("System verdict ACCUMULATE — scale in; a full-size entry is "
+                    "not confirmed")
+        else:  # BUY never lowers a grade
+            note = ""
+
+        if binding:
+            out["grade"] = final
+            out["verdict_capped"] = True
+            out["verdict_note"] = note
+            out["summary"] = (f"{note}. Entry timing on its own reads "
+                              f"{_GRADE_LABEL.get(grade, grade)}.")
+        elif not bullish:
+            # The grade already sits at or below the cap, but the verdict still
+            # rules out a new entry — the read must say so rather than suggest
+            # working an order.
+            out["verdict_note"] = note
+            base = str(timing.get("summary") or "").strip()
+            out["summary"] = (base + " " if base else "") + note + "."
+
+        plan_out = out.get("entry_plan")
+        if isinstance(plan_out, dict):
+            if bullish:
+                plan_out["size_factor"] = _PLAN_SIZE.get(final, 0.5)
+                plan_out["note"] = _PLAN_NOTE.get(final, "Scale in.")
+            else:
+                plan_out["size_factor"] = 0.0
+                plan_out["note"] = (
+                    "No new entry while the system verdict is "
+                    f"{action if action else ('withheld' if withheld else 'pending')}. The zone marks where to "
+                    "look once the verdict turns constructive.")
+        return out
+    except Exception:  # pragma: no cover — contract is "never raises"
+        # Fail closed: an entry call we could not reconcile is not shown as a buy.
+        try:
+            safe = dict(timing)
+            if safe.get("ok") and safe.get("grade") in ("BUY_NOW", "ACCUMULATE"):
+                safe["engine_grade"] = safe.get("grade")
+                safe["grade"] = _VERDICT_MISSING_CAP
+            safe["verdict_action"] = None
+            safe["verdict_capped"] = True
+            safe["verdict_note"] = "Entry call withheld — verdict reconciliation failed"
+            return safe
+        except Exception:
+            return _empty("reconcile_error")

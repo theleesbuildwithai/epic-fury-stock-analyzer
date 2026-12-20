@@ -70,15 +70,20 @@ function computeAction(stock, qhf) {
   if (dStop != null && dStop <= 0 && dStop >= -2)
     return { status: 'near_stop', label: 'NEAR STOP', tone: 'rose',
       detail: `Only ${Math.abs(dStop).toFixed(1)}% above stop ${fmtPrice(stop)} — watch closely.` }
-  if (qhfBearish)
+  // Only the model's STRONG SELL tier is an exit call. A plain SELL read is a
+  // warning to tighten up, not an instruction to liquidate.
+  if (qhfBearish && String(qhf.signal || '').toUpperCase() === 'STRONG SELL')
     return { status: 'strong_sell', label: 'STRONG SELL', tone: 'rose',
-      detail: 'Quant model turned bearish on a long you hold — exit the position.' }
+      detail: 'Quant model turned strongly bearish on a long you hold — exit the position.' }
+  if (qhfBearish)
+    return { status: 'sell_watch', label: 'SELL SIGNAL', tone: 'rose',
+      detail: 'Quant model reads bearish — tighten the stop and reassess; not yet an exit call.' }
   if (hasLevels)
     return { status: 'hold', label: 'HOLD', tone: 'neutral',
       detail: 'Between stop and target — let the position work.' }
   return { status: 'none', label: '', tone: 'neutral', detail: '' }
 }
-const ACTION_NEEDED = new Set(['target', 'stop', 'strong_sell', 'near_target', 'near_stop'])
+const ACTION_NEEDED = new Set(['target', 'stop', 'strong_sell', 'sell_watch', 'near_target', 'near_stop'])
 
 // ─── Market-hours check ───────────────────────────────────────────────────────
 function isMarketHours() {

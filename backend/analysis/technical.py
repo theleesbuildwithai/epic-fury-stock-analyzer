@@ -120,10 +120,17 @@ def calculate_support_resistance(prices: list, window: int = 20) -> dict:
     supports = _dedupe_levels(supports)
     resistances = _dedupe_levels(resistances)
 
-    return {
-        "support": supports[-3:] if len(supports) > 3 else supports,
-        "resistance": resistances[-3:] if len(resistances) > 3 else resistances,
-    }
+    # A level only counts as support while price is above it, and as
+    # resistance while price is below it. A broken floor is a ceiling and a
+    # cleared ceiling is a floor, so re-file every level by where price is now.
+    try:
+        px = float(prices[-1])
+        levels = sorted(set(supports + resistances))
+        supports = _dedupe_levels([l for l in levels if l < px])
+        resistances = _dedupe_levels([l for l in levels if l > px])
+        return {"support": supports[-3:], "resistance": resistances[:3]}
+    except Exception:
+        return {"support": [], "resistance": []}
 
 
 def _dedupe_levels(levels: list, threshold: float = 0.01) -> list:
@@ -142,22 +149,42 @@ def calculate_volume_analysis(volumes: list) -> dict:
     Volume Analysis — tells you if moves are "real" or not.
     Big price move + high volume = real move.
     Big price move + low volume = possibly fake-out.
+
+    The baseline is the average of the 20 sessions BEFORE the latest one, so:
+      * the number means the same thing whatever lookback the caller fetched
+        (it used to be the mean of the whole series — a 1-year and a 5-year
+        request disagreed about whether today's volume was unusual), and
+      * a spike is measured against normal trade, not against an average it
+        has already inflated.
     """
     if not volumes:
         return {}
 
-    avg_volume = int(np.mean(volumes))
-    recent_avg = int(np.mean(volumes[-5:])) if len(volumes) >= 5 else avg_volume
-    latest_volume = volumes[-1]
+    vols = []
+    for v in volumes:
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(fv) and fv >= 0:
+            vols.append(fv)
+    if not vols:
+        return {}
+
+    latest_volume = vols[-1]
+    prior = vols[:-1]
+    base = prior[-20:] if prior else vols
+    avg_volume = int(np.mean(base))
+    recent_avg = int(np.mean(vols[-5:])) if len(vols) >= 5 else avg_volume
 
     volume_ratio = round(latest_volume / avg_volume, 2) if avg_volume > 0 else 0
     volume_trend = "increasing" if recent_avg > avg_volume * 1.1 else (
         "decreasing" if recent_avg < avg_volume * 0.9 else "stable"
     )
-    unusual = latest_volume > avg_volume * 1.5
+    unusual = bool(avg_volume > 0 and latest_volume > avg_volume * 1.5)
 
     return {
-        "latest_volume": latest_volume,
+        "latest_volume": int(latest_volume),
         "avg_volume_20d": avg_volume,
         "recent_avg_5d": recent_avg,
         "volume_ratio": volume_ratio,
@@ -441,6 +468,9 @@ def calculate_hold_duration(prices: list, rsi_values: list, trend: dict, forecas
     }
 
 
+_TRADING_DAYS_PER_YEAR = 252.0
+
+
 def calculate_price_forecast(prices: list, trend: dict,
                              sentiment_tilt: float = None,
                              event_risk: float = None) -> dict:
@@ -555,9 +585,16 @@ def calculate_price_forecast(prices: list, trend: dict,
         # bull/bear targets — honest "we know less right now", not a direction.
         blended_std *= (1.0 + 0.15 * ev_risk)
 
-        # Scale mean and std to the timeframe
-        tf_mean = adjusted_mean * days
-        tf_std = blended_std * np.sqrt(days)
+        # Scale mean and std to the timeframe.
+        # The per-day statistics above are per TRADING session, while the
+        # timeframes are CALENDAR days ("30 days", "1 year" = 365). A calendar
+        # year holds ~252 sessions, so the horizon is converted before
+        # scaling; using calendar days directly overstated drift by 45% and
+        # the width of the cone by 20% at every horizon. One session is the
+        # floor so "1 day" keeps meaning the next session.
+        sessions = max(1.0, days * _TRADING_DAYS_PER_YEAR / 365.0)
+        tf_mean = adjusted_mean * sessions
+        tf_std = blended_std * np.sqrt(sessions)
 
         # Guard: if volatility is effectively zero (perfectly flat price history),
         # norm.cdf/ppf raises ValueError("scale must be positive"). Return 50/50.
@@ -966,7 +1003,10 @@ def calculate_vwap(highs: list, lows: list, closes: list, volumes: list) -> dict
     cum_tp_vol = sum(typical[i] * vols[i] for i in range(window))
     cum_vol = sum(vols)
 
-    vwap = cum_tp_vol / (cum_vol + 1e-10)
+    # Zero-volume instruments (indices, mutual funds) have no VWAP.
+    if not cum_vol or cum_vol <= 0 or cum_tp_vol <= 0:
+        return {"vwap": 0, "price_vs_vwap": 0, "signal": "neutral"}
+    vwap = cum_tp_vol / cum_vol
     current = closes[-1]
     pct_diff = ((current / vwap) - 1) * 100
 
