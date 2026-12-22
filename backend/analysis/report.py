@@ -195,6 +195,16 @@ def generate_full_report(ticker: str, period: str = "2y") -> dict:
         event_risk=event_risk,
     )
 
+    # 5b. Self-learned parameters: one snapshot for the whole report, so the
+    # forecast shown and the verdict built on it use the same version.
+    # Fail-safe: None = hand-set baseline everywhere below.
+    try:
+        from predictions.self_learning import active_params, calibrate_forecast
+        learned = active_params()
+        forecast = calibrate_forecast(forecast, learned)
+    except Exception:
+        learned = None
+
     # 6. Generate the prediction signal (technical + news confirmation)
     signal = generate_signal(closes, rsi, macd, trend, volume_analysis,
                              news_sentiment=news_sentiment)
@@ -250,6 +260,8 @@ def generate_full_report(ticker: str, period: str = "2y") -> dict:
         price_check=price_verification,
         events=event_intel,
         timing=timing_raw,
+        learned=learned,
+        ticker=ticker,
     )
 
     # The entry guidance beside the hold-duration card must say what the
@@ -366,7 +378,7 @@ _VERDICT_ENTRY_GUIDANCE = {
 
 def decide_with_timing(info=None, signal=None, forecast=None, news_sentiment=None,
                        geo=None, tariff=None, earnings_days=None, price_check=None,
-                       events=None, timing=None):
+                       events=None, timing=None, learned=None, ticker=None):
     """The verdict and the entry call, produced together so they cannot disagree.
 
     Returns (decision, timing_view):
@@ -390,6 +402,8 @@ def decide_with_timing(info=None, signal=None, forecast=None, news_sentiment=Non
             earnings_days=earnings_days,
             price_check=price_check,
             events=events,
+            learned=learned,
+            ticker=ticker,
         )
     except Exception:
         decision = None

@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react'
+import { WATCHLIST_ENABLED } from '../lib/watchlist'
 import PriceChart from './PriceChart'
 import CandlestickChart from './CandlestickChart'
 import TechnicalIndicators from './TechnicalIndicators'
@@ -351,8 +352,8 @@ export default function AnalysisDashboard({ data, quantSignal }) {
         <div className="lg:col-span-1">
           <RiskScore risk={data.risk} signal={data.signal} decision={data.decision} />
 
-          {/* Add to / Remove from Watchlist */}
-          {onWatchlist ? (
+          {/* Add to / Remove from Watchlist — hidden with the Watchlist page */}
+          {!WATCHLIST_ENABLED ? null : onWatchlist ? (
             <div className="mt-4 space-y-2">
               <div className="w-full py-3 px-4 bg-neutral-900 text-green-500 font-medium rounded-lg
                               border border-green-500/30 text-center text-sm flex items-center justify-center gap-2">

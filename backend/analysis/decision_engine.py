@@ -108,8 +108,17 @@ def _score_forecast(forecast):
     return score, drivers, risks
 
 
-def _score_news(news_sentiment, sector=None):
+def _score_news(news_sentiment, sector=None, blend=None):
     """Stock headlines + overall market tape + the stock's own sector tone."""
+    b_stock, b_mkt, b_sec = 0.55, 0.25, 0.20
+    if isinstance(blend, dict):
+        try:
+            vals = [float(blend["stock"]), float(blend["market"]), float(blend["sector"])]
+            tot = sum(vals)
+            if all(0.05 <= v <= 0.95 for v in vals) and tot > 0:
+                b_stock, b_mkt, b_sec = (v / tot for v in vals)
+        except (KeyError, TypeError, ValueError):
+            pass
     drivers, risks = [], []
     ns = _dict(news_sentiment)
     stock_s = _clamp(_num(ns.get("stock_sentiment"), 0.0) or 0.0, -1.0, 1.0)
@@ -119,7 +128,7 @@ def _score_news(news_sentiment, sector=None):
     sec = _dict(ns.get("sector_sentiment")).get(sector) if sector else None
     if isinstance(sec, dict):
         sec_s = _clamp(_num(sec.get("score"), 0.0) or 0.0, -1.0, 1.0)
-    combined = 0.55 * stock_s + 0.25 * mkt_s + 0.20 * sec_s  # -1..1
+    combined = b_stock * stock_s + b_mkt * mkt_s + b_sec * sec_s  # -1..1
     score = _clamp(50.0 + combined * 50.0, 0.0, 100.0)
     if stock_s >= 0.25:
         drivers.append(f"Stock-specific news tone positive ({stock_s:+.2f})")
@@ -134,16 +143,23 @@ def _score_news(news_sentiment, sector=None):
     return score, drivers, risks
 
 
-def _score_macro_geo(geo, tariff, sector=None):
+def _score_macro_geo(geo, tariff, sector=None, geo_scores=None):
     """Geopolitical + political(tariff/policy) scan mapped to this sector."""
     drivers, risks = [], []
     score = 55.0  # quiet world = mild tailwind
     level = _label(geo, "risk_level", "LOW") or "LOW"
+    # Learned alarm levels can only soften the hand-set penalty, inside
+    # CRITICAL 25-40 and ELEVATED 40-48; anything else is ignored.
+    gs = geo_scores if isinstance(geo_scores, dict) else {}
+    crit = _num(gs.get("CRITICAL"), 25.0)
+    elev = _num(gs.get("ELEVATED"), 40.0)
+    crit = _clamp(crit if crit is not None else 25.0, 25.0, 40.0)
+    elev = _clamp(elev if elev is not None else 40.0, 40.0, 48.0)
     if level == "CRITICAL":
-        score = 25.0
+        score = crit
         risks.append("Geopolitical risk CRITICAL — active conflict headlines")
     elif level == "ELEVATED":
-        score = 40.0
+        score = elev
         risks.append("Geopolitical risk ELEVATED")
     # Sector-specific adjustment from the geo scan (defense up, etc.)
     sec_adj = _num(_dict(_dict(geo).get("sector_adjustments")).get(sector), 0.0) or 0.0
@@ -286,9 +302,46 @@ def _event_tilt(events):
     return tilt, drivers, risks
 
 
+_NOTCH_DOWN = {"BUY": "ACCUMULATE", "ACCUMULATE": "HOLD"}
+
+
+def _learned_view(learned):
+    """Read the self-learning parameter set defensively. Anything missing,
+    malformed or out of bounds falls back to the hand-set value, so a bad
+    parameter store can never produce a verdict the baseline rules forbid."""
+    L = learned if isinstance(learned, dict) else {}
+    base = {"technical": _W_TECHNICAL, "forecast": _W_FORECAST, "news": _W_NEWS,
+            "macro_geo": _W_MACRO, "fundamental": _W_FUNDAMENTAL}
+    weights = dict(base)
+    w = L.get("weights")
+    if isinstance(w, dict):
+        try:
+            cand = {k: float(w[k]) for k in base}
+            tot = sum(cand.values())
+            if tot > 0 and all(base[k] * 0.45 <= cand[k] / tot <= base[k] * 1.7 for k in base):
+                weights = {k: cand[k] / tot for k in base}
+        except (KeyError, TypeError, ValueError):
+            pass
+    shift = _num(L.get("threshold_shift"), 0.0) or 0.0
+    gain = _num(L.get("event_gain"), 1.0)
+    mem = L.get("ticker_memory")
+    guards = L.get("guards")
+    return {
+        "weights": weights,
+        "shift": _clamp(shift, 0.0, 6.0),
+        "promotion": L.get("timing_promotion") is not False,
+        "memory": mem if isinstance(mem, dict) else {},
+        "guards": guards if isinstance(guards, list) else [],
+        "blend": L.get("news_blend") if isinstance(L.get("news_blend"), dict) else None,
+        "geo_scores": L.get("geo_scores") if isinstance(L.get("geo_scores"), dict) else None,
+        "event_gain": _clamp(gain if gain is not None else 1.0, 0.5, 1.5),
+        "version": L.get("version"),
+    }
+
+
 def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
                   geo=None, tariff=None, timing=None, earnings_days=None,
-                  price_check=None, events=None):
+                  price_check=None, events=None, learned=None, ticker=None):
     """Combine every scanner into one autonomous verdict.
 
     All inputs optional; missing inputs score neutral (50). Returns a dict:
@@ -352,27 +405,35 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
     if sector in ("N/A", "Unknown", ""):
         sector = None
 
+    # Self-learned parameters (predictions.self_learning). None = hand-set
+    # baseline. Learned values re-weight evidence and can remove a bullish
+    # call; nothing learned can create one the rules below would not allow.
+    LV = _learned_view(learned)
+    learned_notes = []
+
     t_score, t_dr, t_rk = _score_technical(signal)
     f_score, f_dr, f_rk = _score_forecast(forecast)
-    n_score, n_dr, n_rk = _score_news(news_sentiment, sector)
-    m_score, m_dr, m_rk = _score_macro_geo(geo, tariff, sector)
+    n_score, n_dr, n_rk = _score_news(news_sentiment, sector, LV["blend"])
+    m_score, m_dr, m_rk = _score_macro_geo(geo, tariff, sector, LV["geo_scores"])
     u_score, u_dr, u_rk = _score_fundamental(info)
 
     # Event intelligence tilt — historical-reaction read of outages, security
     # threats, IPO tape, shutdowns etc. Bounded ±6 on the macro component so
     # it can tilt a verdict, never create one. Absent/garbage input = 0.
     ev_tilt, ev_dr, ev_rk = _event_tilt(events)
+    ev_tilt = _clamp(ev_tilt * LV["event_gain"], -6.0, 6.0)
     if ev_tilt:
         m_score = _clamp(m_score + ev_tilt, 0.0, 100.0)
     m_dr = m_dr + ev_dr
     m_rk = m_rk + ev_rk
 
+    _w = LV["weights"]
     composite = (
-        t_score * _W_TECHNICAL
-        + f_score * _W_FORECAST
-        + n_score * _W_NEWS
-        + m_score * _W_MACRO
-        + u_score * _W_FUNDAMENTAL
+        t_score * _w["technical"]
+        + f_score * _w["forecast"]
+        + n_score * _w["news"]
+        + m_score * _w["macro_geo"]
+        + u_score * _w["fundamental"]
     )
 
     drivers = t_dr + f_dr + n_dr + m_dr + u_dr
@@ -387,9 +448,11 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
         if _g in _TIMING_GRADES:
             timing_grade = _g
 
-    if composite >= _BUY_NOW:
+    # The bullish lines can only be raised by learning, never lowered.
+    _shift = LV["shift"]
+    if composite >= _BUY_NOW + _shift:
         action = "BUY"
-    elif composite >= _ACCUMULATE:
+    elif composite >= _ACCUMULATE + _shift:
         action = "ACCUMULATE"
     elif composite >= _HOLD_FLOOR:
         action = "HOLD"
@@ -410,9 +473,11 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
     #
     # 1. Timing confirmation (the only promotion): a constructive composite
     #    with a clean entry becomes BUY.
-    if timing_grade == "BUY_NOW" and action == "ACCUMULATE":
+    if timing_grade == "BUY_NOW" and action == "ACCUMULATE" and LV["promotion"]:
         action = "BUY"
         drivers.append("Entry timing engine confirms BUY NOW")
+    elif timing_grade == "BUY_NOW" and action == "ACCUMULATE":
+        learned_notes.append("timing promotion suspended")
 
     # 2. Timing caps. BUY means "enter at current levels", so it requires the
     #    timing engine to agree; anything less is at most a scale-in, and a
@@ -450,7 +515,49 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
         earnings_blackout = True
         guards.append(f"Earnings in {ed}d — binary event; new entries withheld until the print clears")
 
-    stance = ("BULLISH" if composite >= _ACCUMULATE
+    # 6. Learned guards — conditions under which bullish reads have reliably
+    #    lost to the index become a one-notch step down.
+    _comp_now = {"technical": t_score, "forecast": f_score, "news": n_score,
+                 "macro_geo": m_score, "fundamental": u_score}
+    for g in LV["guards"][:12]:
+        if not isinstance(g, dict) or action not in _NOTCH_DOWN:
+            continue
+        cv = _comp_now.get(g.get("component"))
+        cut = _num(g.get("cut"))
+        if cv is None or cut is None or cv > cut:
+            continue
+        action = _NOTCH_DOWN[action]
+        guards.append(
+            f"Learned guard: bullish reads with {g.get('component')} at or below {cut:.0f} "
+            f"have lagged the index — stepped down to {action}")
+        learned_notes.append(f"guard {g.get('id')}")
+        break
+
+    # 7. Repeat-miss memory — a name the system has kept getting wrong in the
+    #    same direction is stepped one notch toward HOLD.
+    _mem = LV["memory"].get(str(ticker or "").upper()) if ticker else None
+    if isinstance(_mem, dict):
+        _bull = int(_num(_mem.get("bull"), 0) or 0)
+        _ba = _num(_mem.get("bull_avg"))
+        for _i in range(max(0, min(_bull, 2))):
+            if action in _NOTCH_DOWN:
+                action = _NOTCH_DOWN[action]
+                if _i == 0:
+                    guards.append(
+                        "Repeat-miss memory: earlier bullish calls on this name lagged the index"
+                        + (f" by {abs(_ba):.1f}% on average" if _ba is not None else "")
+                        + " — stepped down")
+                    learned_notes.append("repeat-miss memory")
+        if int(_num(_mem.get("bear"), 0) or 0) and action == "REDUCE":
+            _ra = _num(_mem.get("bear_avg"))
+            action = "HOLD"
+            guards.append(
+                "Repeat-miss memory: after earlier bearish calls this name beat the index"
+                + (f" by {abs(_ra):.1f}% on average" if _ra is not None else "")
+                + " — REDUCE softened to HOLD")
+            learned_notes.append("repeat-miss memory")
+
+    stance = ("BULLISH" if composite >= _ACCUMULATE + _shift
               else "BEARISH" if composite < _HOLD_FLOOR
               else "NEUTRAL")
     # Conviction = distance from 50, scaled; agreement across components adds.
@@ -508,6 +615,8 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
         # consumed (None = no graded timing read was available).
         "base_action": base_action,
         "timing_grade": timing_grade,
+        # Which self-learned parameter set produced this verdict.
+        "learning": {"version": LV["version"], "applied": learned_notes[:4]},
     }
 
 
@@ -543,7 +652,8 @@ def apply_earnings_gate(decision, earnings_days):
 # Site-wide market stance
 # ─────────────────────────────────────────────────────────────────────────────
 
-def market_decision(market_sentiment=None, geo=None, tariff=None, events=None):
+def market_decision(market_sentiment=None, geo=None, tariff=None, events=None,
+                    learned=None):
     """Session-level stance for the whole site: RISK_ON / NEUTRAL / RISK_OFF.
 
     Pure function over already-fetched reads. Every page can render this
@@ -554,13 +664,21 @@ def market_decision(market_sentiment=None, geo=None, tariff=None, events=None):
     level = _label(geo, "risk_level", "LOW") or "LOW"
     t_dir = _label(tariff, "tariff_direction", "QUIET") or "QUIET"
 
+    # Self-learned read of the same alarms the per-stock engine uses: when the
+    # record shows an alarm level has not been followed by a weaker index, its
+    # penalty is discounted — by at most half, never removed.
+    LV = _learned_view(learned)
+    gs = LV["geo_scores"] or {}
+    crit = _clamp(_num(gs.get("CRITICAL"), 25.0) or 25.0, 25.0, 40.0)
+    elev = _clamp(_num(gs.get("ELEVATED"), 40.0) or 40.0, 40.0, 48.0)
+
     pts = score * 40.0  # news tape: -40..+40
     notes = []
     if level == "CRITICAL":
-        pts -= 35
+        pts -= 35 * (1.0 - 0.5 * (crit - 25.0) / 15.0)
         notes.append("Geopolitical risk CRITICAL")
     elif level == "ELEVATED":
-        pts -= 15
+        pts -= 15 * (1.0 - 0.5 * (elev - 40.0) / 8.0)
         notes.append("Geopolitical risk elevated")
     if t_dir == "ESCALATING":
         pts -= 10
@@ -571,6 +689,7 @@ def market_decision(market_sentiment=None, geo=None, tariff=None, events=None):
 
     # Event intelligence — same bounded tilt the per-stock engine uses.
     ev_tilt, _, _ = _event_tilt(events)
+    ev_tilt = _clamp(ev_tilt * LV["event_gain"], -6.0, 6.0)
     if ev_tilt:
         pts += ev_tilt
         ev_notes = _dict(events).get("notes")

@@ -1,8 +1,8 @@
 import { useState, useEffect } from 'react'
-import { useParams, useSearchParams, Link } from 'react-router-dom'
+import { useParams, useSearchParams, useLocation, Link } from 'react-router-dom'
 import AnalysisDashboard from '../components/AnalysisDashboard'
 import QuantAnalytics from '../components/QuantAnalytics'
-import { addPickToWatchlist } from '../lib/watchlist'
+import { addPickToWatchlist, WATCHLIST_ENABLED } from '../lib/watchlist'
 
 // ─── Quant HF Signal Card ─────────────────────────────────────────────────────
 function QuantHFCard({ sig }) {
@@ -211,7 +211,7 @@ function PickSummaryCard({ pick, side }) {
         )}
       </div>
 
-      {isLong && (
+      {isLong && WATCHLIST_ENABLED && (
         <div className="mt-5">
           <button
             onClick={() => setWlState(addPickToWatchlist(pick))}
@@ -353,96 +353,108 @@ function WhyToBuyPanel({ pick }) {
   )
 }
 
+// Fetch JSON with a hard timeout. Never throws: returns { ok, json, error }.
+async function fetchJson(url, ms, signal) {
+  const ctl = new AbortController()
+  const timer = setTimeout(() => ctl.abort(), ms)
+  const onAbort = () => ctl.abort()
+  if (signal) signal.addEventListener('abort', onAbort)
+  try {
+    const res = await fetch(url, { signal: ctl.signal })
+    if (!res.ok) {
+      let m = `HTTP ${res.status}`
+      try { const e = await res.json(); m = (e && typeof e.detail === 'string' && e.detail) || m } catch { /* keep status */ }
+      return { ok: false, json: null, error: m }
+    }
+    return { ok: true, json: await res.json(), error: null }
+  } catch (e) {
+    return { ok: false, json: null, error: ctl.signal.aborted ? 'Request timed out.' : (e && e.message) || 'Network error.' }
+  } finally {
+    clearTimeout(timer)
+    if (signal) signal.removeEventListener('abort', onAbort)
+  }
+}
+
+const ANALYZE_TIMEOUT_MS = 75000
+const SIDE_TIMEOUT_MS = 25000
+
 export default function SymbolDetail() {
-  const { ticker } = useParams()
+  const { ticker: rawTicker } = useParams()
+  const ticker = String(rawTicker || '').trim().toUpperCase()
   const [params] = useSearchParams()
+  const location = useLocation()
   const side = params.get('side') || 'long'
+  // The STB list hands its pick over with the navigation, so the pick card
+  // paints on the first frame instead of waiting on a second list fetch.
+  const handedPick = location.state && location.state.pick && location.state.pick.ticker === ticker
+    ? location.state.pick : null
   const [analysis, setAnalysis] = useState(null)
-  const [pick, setPick] = useState(null)
+  const [pick, setPick] = useState(handedPick)
   const [quantSignal, setQuantSignal] = useState(null)
-  const [loading, setLoading] = useState(true)
+  const [analysisLoading, setAnalysisLoading] = useState(true)
   const [error, setError] = useState(null)
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
-    let cancelled = false
-    async function load() {
-      setLoading(true); setError(null); setAnalysis(null); setPick(null); setQuantSignal(null)
-      // Each source is INDEPENDENT and fail-isolated: a failure in /api/analyze
-      // must never prevent the STB pick card + Why-to-buy evidence from rendering.
-      // We only surface the error banner if EVERY source fails.
-      let analyzeOk = false, pickOk = false, quantOk = false
-      let analyzeErr = null
+    const ctl = new AbortController()
+    const live = () => !ctl.signal.aborted
+    setAnalysis(null); setError(null); setQuantSignal(null)
+    setPick(handedPick); setAnalysisLoading(true)
+    if (!ticker) { setError('No ticker in the address.'); setAnalysisLoading(false); return () => ctl.abort() }
+    const t = encodeURIComponent(ticker)
 
-      // 1) Standard analysis (non-blocking) — quant-picks/STB never gated on this.
-      try {
-        const aRes = await fetch(`/api/analyze/${ticker}`)
-        if (aRes.ok) {
-          const aJson = await aRes.json()
-          if (!cancelled) { setAnalysis(aJson); analyzeOk = true }
-        } else {
-          let m = `HTTP ${aRes.status}`
-          try { const e = await aRes.json(); m = e.detail || m } catch {}
-          analyzeErr = m
-        }
-      } catch (e) { analyzeErr = e.message }
+    // The three sources load IN PARALLEL and each paints the moment it lands.
+    // Nothing on this page waits for anything else, and every request has a
+    // hard timeout, so the page can never sit on a blank loading panel.
 
-      // 2) STB pick + Why-to-buy fundamentals (independent of analyze).
-      try {
-        const sRes = await fetch(`/api/symbols-to-buy`)
-        if (sRes.ok) {
-          const sJson = await sRes.json()
-          if (!cancelled && sJson.ok) {
-            const list = side === 'short' ? (sJson.short_picks || []) : (sJson.long_picks || [])
-            const found = list.find(p => p.ticker === ticker)
-              || (sJson.long_picks || []).find(p => p.ticker === ticker)
-              || (sJson.short_picks || []).find(p => p.ticker === ticker)
-            if (found) { setPick(found); pickOk = true }
-          }
-        }
-      } catch { /* pick stays null — page still renders analysis + quant */ }
-
-      // 3) Quant HF signal (cache-only, no rate-limit risk), independent.
-      try {
-        const qRes = await fetch(`/api/quant-picks`)
-        let qp = null
-        if (!cancelled && qRes.ok) {
-          const qJson = await qRes.json()
-          const allPicks = [...(qJson.long_picks || []), ...(qJson.short_picks || [])]
-          qp = allPicks.find(p => p.ticker === ticker) || null
-          if (qp) { setQuantSignal({
-            direction: qp.direction,
-            confidence: qp.confidence,
-            composite_score: qp.composite_score,
-            factors: qp.factors,
-          }); quantOk = true }
-        }
-        // Fallback: ticker not in the pre-scanned pick universe. Run the
-        // per-ticker quant scorer so a QHF signal ALWAYS shows for any symbol.
-        if (!cancelled && !qp) {
-          const wRes = await fetch(`/api/watchlist-analysis/${ticker}`)
-          if (wRes.ok) {
-            const wJson = await wRes.json()
-            if (!cancelled && wJson && wJson.analyzed && wJson.direction) {
-              setQuantSignal({
-                direction: wJson.direction,
-                confidence: wJson.confidence,
-                composite_score: wJson.composite_score,
-                factors: wJson.factors,
-              }); quantOk = true
-            }
-          }
-        }
-      } catch { /* quant card stays hidden if scorer itself fails */ }
-
-      // Only show the error banner when NOTHING rendered.
-      if (!cancelled) {
-        if (!analyzeOk && !pickOk && !quantOk) setError(analyzeErr || 'Unable to load analysis.')
-        setLoading(false)
+    // 1) Analysis — the page body. One automatic retry on failure.
+    ;(async () => {
+      let r = await fetchJson(`/api/analyze/${t}`, ANALYZE_TIMEOUT_MS, ctl.signal)
+      if (!r.ok && live()) {
+        await new Promise(res => setTimeout(res, 1500))
+        if (live()) r = await fetchJson(`/api/analyze/${t}`, ANALYZE_TIMEOUT_MS, ctl.signal)
       }
-    }
-    load()
-    return () => { cancelled = true }
-  }, [ticker, side])
+      if (!live()) return
+      if (r.ok && r.json && typeof r.json === 'object') setAnalysis(r.json)
+      else setError(r.error || 'Unable to load analysis.')
+      setAnalysisLoading(false)
+    })()
+
+    // 2) STB pick (refreshes the handed-over copy; failure keeps that copy).
+    ;(async () => {
+      const r = await fetchJson(`/api/symbols-to-buy`, SIDE_TIMEOUT_MS, ctl.signal)
+      if (!live() || !r.ok || !r.json || !r.json.ok) return
+      const longs = Array.isArray(r.json.long_picks) ? r.json.long_picks : []
+      const shorts = Array.isArray(r.json.short_picks) ? r.json.short_picks : []
+      const list = side === 'short' ? shorts : longs
+      const found = list.find(p => p && p.ticker === ticker)
+        || longs.find(p => p && p.ticker === ticker)
+        || shorts.find(p => p && p.ticker === ticker)
+      if (found) setPick(found)
+    })()
+
+    // 3) Quant signal — per-ticker scorer (small payload).
+    ;(async () => {
+      const r = await fetchJson(`/api/watchlist-analysis/${t}`, SIDE_TIMEOUT_MS, ctl.signal)
+      if (!live() || !r.ok) return
+      const w = r.json
+      if (w && w.analyzed && w.direction) {
+        setQuantSignal({
+          direction: w.direction,
+          confidence: w.confidence,
+          composite_score: w.composite_score,
+          factors: w.factors,
+        })
+      }
+    })()
+
+    return () => ctl.abort()
+    // handedPick is derived from the navigation and is stable per ticker.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ticker, side, attempt])
+
+  const loading = analysisLoading && !analysis && !pick
+  const analysisFailed = !analysisLoading && !analysis
 
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
@@ -459,18 +471,28 @@ export default function SymbolDetail() {
         </div>
       )}
 
-      {error && !loading && (
-        <div className="bg-red-900/30 border border-red-700 rounded-lg p-4 text-red-300 mb-6">
-          {error}
+      {pick && <PickSummaryCard pick={pick} side={side} />}
+
+      {/* Why-to-buy evidence — detail page only; keeps the STB list uncrowded */}
+      {pick && side === 'long' && <WhyToBuyPanel pick={pick} />}
+
+      {pick && analysisLoading && !analysis && (
+        <div className="bg-neutral-900/40 border border-neutral-800/60 rounded-xl p-6 text-center text-neutral-500 text-sm mt-4">
+          Loading full analysis for {ticker}…
         </div>
       )}
 
-      {pick && !loading && <PickSummaryCard pick={pick} side={side} />}
+      {analysisFailed && (
+        <div className="bg-red-900/30 border border-red-700 rounded-lg p-4 text-red-300 mt-4 mb-6 flex items-center justify-between gap-4">
+          <span>Analysis for {ticker} did not load{error ? `: ${error}` : '.'}</span>
+          <button
+            onClick={() => setAttempt(a => a + 1)}
+            className="shrink-0 px-3 py-1.5 rounded-md border border-neutral-600 text-white text-sm hover:bg-neutral-800"
+          >Retry</button>
+        </div>
+      )}
 
-      {/* Why-to-buy evidence — detail page only; keeps the STB list uncrowded */}
-      {pick && !loading && side === 'long' && <WhyToBuyPanel pick={pick} />}
-
-      {!pick && analysis && !loading && (
+      {!pick && analysis && (
         <div className="bg-neutral-900/50 border border-neutral-700/50 rounded-lg px-4 py-3 text-sm text-neutral-300 mb-6">
           <span className="font-bold text-white">{ticker}</span> is not currently in the Symbols-to-Buy
           selection set — displaying standard analysis only. The screening engine refreshes every ~30 minutes.
@@ -478,9 +500,9 @@ export default function SymbolDetail() {
       )}
 
       {/* Quant HF 22-factor signal card — shown when ticker appears in the quant engine queue */}
-      {quantSignal && !loading && <QuantHFCard sig={quantSignal} />}
+      {quantSignal && <QuantHFCard sig={quantSignal} />}
 
-      {analysis && !loading && (
+      {analysis && (
         <div className="mt-4">
           <AnalysisDashboard data={analysis} />
         </div>
@@ -488,7 +510,7 @@ export default function SymbolDetail() {
 
       {/* Quant Analytics — advanced multi-panel section, analyze page only.
           Self-contained + fail-isolated; renders nothing on insufficient data. */}
-      {analysis && !loading && (
+      {analysis && (
         <div className="mt-4">
           <QuantAnalytics analysis={analysis} ticker={ticker} pick={pick} />
         </div>

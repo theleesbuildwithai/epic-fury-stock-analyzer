@@ -381,6 +381,14 @@ def _is_relevant_to_ticker(title, ticker, company_name=""):
 # ============================================================
 #  Main News Fetcher
 # ============================================================
+def _learned_source_trust(source):
+    try:
+        from predictions.self_learning import source_trust
+        return source_trust(source)
+    except Exception:
+        return 1.0
+
+
 def get_market_news():
     """
     Fetch latest market news from Yahoo Finance, CNN (7 feeds), CNBC,
@@ -458,8 +466,11 @@ def get_market_news():
         h["is_macro"] = _is_macro_event(h["title"])
         h["age_hours"] = round(_get_headline_age_hours(h.get("pub_date", "")), 1)
         h["recency_weight"] = _recency_weight(h["age_hours"])
-        # Weighted sentiment = raw sentiment * recency multiplier
-        h["weighted_sentiment"] = round(h["sentiment"] * h["recency_weight"], 3)
+        # Weighted sentiment = raw sentiment * recency multiplier * the
+        # source's learned track record (1.0 until the learner has evidence;
+        # bounded 0.6-1.4).
+        h["weighted_sentiment"] = round(
+            h["sentiment"] * h["recency_weight"] * _learned_source_trust(h.get("source")), 3)
 
     # STALE CUTOFF — the market trades the present. Headlines with a known
     # age past the cutoff are dropped entirely; unknown-age items survive

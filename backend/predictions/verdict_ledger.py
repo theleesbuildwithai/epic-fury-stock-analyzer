@@ -82,6 +82,52 @@ def _conn():
             UNIQUE(ticker, date)
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS news_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticker TEXT NOT NULL,
+            date TEXT NOT NULL,
+            stock_sentiment REAL,
+            market_score REAL,
+            sector_score REAL,
+            headlines INTEGER,
+            sources TEXT,
+            price REAL NOT NULL,
+            outcome_1 REAL,
+            outcome_3 REAL,
+            outcome_7 REAL,
+            scored_at TEXT,
+            UNIQUE(ticker, date)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS market_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticker TEXT NOT NULL,
+            date TEXT NOT NULL,
+            market_score REAL,
+            geo_level TEXT,
+            geo_score REAL,
+            tariff_direction TEXT,
+            event_adj REAL,
+            event_classes TEXT,
+            outcome_1 REAL,
+            outcome_3 REAL,
+            outcome_7 REAL,
+            scored_at TEXT,
+            UNIQUE(ticker, date)
+        )
+    """)
+    # Additive migrations — a column is only ever added, never changed.
+    try:
+        have = {r[1] for r in conn.execute("PRAGMA table_info(verdict_ledger)")}
+        for col, typ in (("prob_up_30_raw", "REAL"), ("prob_up_7_raw", "REAL"),
+                         ("base_action", "TEXT"), ("timing_grade", "TEXT"),
+                         ("learn_version", "INTEGER")):
+            if col not in have:
+                conn.execute(f"ALTER TABLE verdict_ledger ADD COLUMN {col} {typ}")
+    except Exception:
+        pass
     return conn
 
 
@@ -120,8 +166,9 @@ def record_verdict(ticker, decision, forecast=None, price=None, date=None):
             cur = conn.execute(
                 """INSERT OR IGNORE INTO verdict_ledger
                    (ticker, date, action, stance, conviction, composite,
-                    components, prob_up_30, price)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    components, prob_up_30, price, prob_up_30_raw, learn_version,
+                    prob_up_7_raw, base_action, timing_grade)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     str(ticker).upper(), day, action,
                     decision.get("stance"),
@@ -129,6 +176,11 @@ def record_verdict(ticker, decision, forecast=None, price=None, date=None):
                     _num(decision.get("score")),
                     json.dumps(decision.get("components") or {}),
                     prob30, px,
+                    _prob_up_30(forecast, raw=True),
+                    _learn_version(decision),
+                    _prob_up_30(forecast, raw=True, days=7),
+                    decision.get("base_action") if isinstance(decision.get("base_action"), str) else None,
+                    decision.get("timing_grade") if isinstance(decision.get("timing_grade"), str) else None,
                 ),
             )
             return cur.rowcount > 0
@@ -139,13 +191,188 @@ def record_verdict(ticker, decision, forecast=None, price=None, date=None):
             pass
 
 
-def _prob_up_30(forecast):
+def _prob_up_30(forecast, raw=False, days=30):
+    """30-day probability of a gain. raw=True returns the model's own number
+    from before the learned calibration (same value when none was applied)."""
     fc = (forecast or {}).get("forecasts") if isinstance(forecast, dict) else None
     if isinstance(fc, list):
         for f in fc:
-            if isinstance(f, dict) and f.get("days") == 30:
+            if isinstance(f, dict) and f.get("days") == days:
+                if raw:
+                    r = _num(f.get("prob_up_raw"))
+                    if r is not None:
+                        return r
                 return _num(f.get("prob_up"))
     return None
+
+
+def _learn_version(decision):
+    try:
+        v = ((decision or {}).get("learning") or {}).get("version")
+        return int(v) if v is not None else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+NEWS_HORIZONS = (1, 3, 7)
+
+
+def record_news(ticker, news_sentiment, sector=None, price=None, date=None):
+    """One row per ticker per day: the news read the verdict was built on.
+    The learner later measures which parts of that read predicted the move.
+    Returns True when a row was written."""
+    if not isinstance(news_sentiment, dict):
+        return False
+    px = _num(price)
+    if px is None or px < _MIN_PRICE:
+        return False
+    stock = _num(news_sentiment.get("stock_sentiment"))
+    mkt = news_sentiment.get("market_sentiment")
+    market = _num(mkt.get("score")) if isinstance(mkt, dict) else None
+    sec = news_sentiment.get("sector_sentiment")
+    sec = sec.get(sector) if isinstance(sec, dict) and sector else None
+    sector_score = _num(sec.get("score")) if isinstance(sec, dict) else None
+    heads = news_sentiment.get("stock_headlines")
+    heads = [h for h in heads if isinstance(h, dict)] if isinstance(heads, list) else []
+    by_src = {}
+    for h in heads:
+        src, sv = h.get("source"), _num(h.get("sentiment"))
+        if isinstance(src, str) and src and sv is not None:
+            by_src.setdefault(src[:40], []).append(sv)
+    sources = {k: round(sum(v) / len(v), 3) for k, v in by_src.items()}
+    if stock is None and market is None and sector_score is None:
+        return False
+    day = date or datetime.utcnow().strftime("%Y-%m-%d")
+    conn = None
+    try:
+        conn = _conn()
+        with conn:
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO news_ledger
+                   (ticker, date, stock_sentiment, market_score, sector_score,
+                    headlines, sources, price)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (str(ticker).upper(), day, stock, market, sector_score,
+                 len(heads), json.dumps(sources), px))
+            return cur.rowcount > 0
+    except Exception:
+        return False
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+
+
+def record_market(news_sentiment=None, geo=None, tariff=None, events=None, date=None):
+    """One row per day: the market-level read (tape tone, geopolitical level,
+    trade-policy direction, event tilt). Scored against the index by the
+    learner. Returns True when a row was written."""
+    mkt = (news_sentiment or {}).get("market_sentiment") if isinstance(news_sentiment, dict) else None
+    market = _num(mkt.get("score")) if isinstance(mkt, dict) else None
+    geo = geo if isinstance(geo, dict) else {}
+    tariff = tariff if isinstance(tariff, dict) else {}
+    events = events if isinstance(events, dict) else {}
+    level = geo.get("risk_level") if isinstance(geo.get("risk_level"), str) else None
+    if market is None and level is None:
+        return False
+    classes = []
+    for e in events.get("events") or []:
+        if isinstance(e, dict):
+            k = e.get("class") or e.get("key") or e.get("event_class")
+            if isinstance(k, str):
+                classes.append(k[:40])
+    t_dir = tariff.get("tariff_direction") or geo.get("tariff_direction")
+    day = date or datetime.utcnow().strftime("%Y-%m-%d")
+    conn = None
+    try:
+        conn = _conn()
+        with conn:
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO market_ledger
+                   (ticker, date, market_score, geo_level, geo_score,
+                    tariff_direction, event_adj, event_classes)
+                   VALUES ('SPY', ?, ?, ?, ?, ?, ?, ?)""",
+                (day, market, level, _num(geo.get("risk_score")),
+                 t_dir if isinstance(t_dir, str) else None,
+                 _num(events.get("market_adjustment")),
+                 json.dumps(sorted(set(classes)))))
+            return cur.rowcount > 0
+    except Exception:
+        return False
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+
+
+def score_market(series, as_of=None):
+    """Fill market_ledger outcomes from an index close series
+    [(date_iso, close), ...]. The base is the last close BEFORE the row's
+    date (the read is formed during that session), so a row needs no stored
+    price. Returns rows updated."""
+    series = sorted((str(d)[:10], float(c)) for d, c in (series or [])
+                    if _num(c) is not None and _num(c) >= _MIN_PRICE)
+    cutoff = as_of or datetime.utcnow().strftime("%Y-%m-%d")
+    series = [(d, c) for d, c in series if d < cutoff]
+    if len(series) < 2:
+        return 0
+
+    def before(day):
+        found = None
+        for d, c in series:
+            if d >= day:
+                break
+            found = c
+        return found
+
+    def on_or_after(day):
+        for d, c in series:
+            if d >= day:
+                return c
+        return None
+
+    updated = 0
+    conn = None
+    try:
+        conn = _conn()
+        with conn:
+            rows = conn.execute(
+                "SELECT id, date, outcome_1, outcome_3, outcome_7 FROM market_ledger "
+                "WHERE outcome_1 IS NULL OR outcome_3 IS NULL OR outcome_7 IS NULL").fetchall()
+            for rid, day, o1, o3, o7 in rows:
+                try:
+                    base_dt = datetime.strptime(day, "%Y-%m-%d")
+                except (TypeError, ValueError):
+                    continue
+                base = before(day)
+                if base is None or series[0][0] >= day:
+                    continue
+                old = [o1, o3, o7]
+                new = list(old)
+                for i, h in enumerate(NEWS_HORIZONS):
+                    if old[i] is None:
+                        c = on_or_after((base_dt + timedelta(days=h)).strftime("%Y-%m-%d"))
+                        if c is not None:
+                            new[i] = round((c - base) / base * 100.0, 3)
+                if new != old:
+                    conn.execute(
+                        "UPDATE market_ledger SET outcome_1=?, outcome_3=?, outcome_7=?, "
+                        "scored_at = CASE WHEN ? IS NOT NULL THEN ? ELSE scored_at END WHERE id=?",
+                        (*new, new[-1], datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"), rid))
+                    updated += 1
+    except Exception:
+        return updated
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+    return updated
 
 
 def record_stb_pick(ticker, pick, timing, decision, forecast=None, price=None, date=None):
@@ -317,6 +544,9 @@ def score_pending(ticker, chart_data, as_of=None):
             updated += _score_table(conn, "stb_pick_ledger", STB_HORIZONS,
                                     ticker, close_on_or_after,
                                     first_date, close_on_or_before)
+            updated += _score_table(conn, "news_ledger", NEWS_HORIZONS,
+                                    ticker, close_on_or_after,
+                                    first_date, close_on_or_before)
     finally:
         try:
             conn.close()
@@ -344,8 +574,11 @@ def pending_matured_tickers(as_of=None):
     try:
         conn = _conn()
         found = set()
+        # A news row asks for a fetch only once its last horizon has matured,
+        # so a one-off ticker costs one request, not one per horizon.
         for table, horizons in (("verdict_ledger", HORIZONS),
-                                ("stb_pick_ledger", STB_HORIZONS)):
+                                ("stb_pick_ledger", STB_HORIZONS),
+                                ("news_ledger", NEWS_HORIZONS[-1:])):
             where = " OR ".join(f"(outcome_{h} IS NULL AND date <= ?)" for h in horizons)
             for (t,) in conn.execute(
                     f"SELECT DISTINCT ticker FROM {table} WHERE {where}",
@@ -367,7 +600,8 @@ def ledger_rows(table="verdict", limit=1000):
 
     table: "verdict" or "stb". Returns a list of plain dicts.
     """
-    name = {"verdict": "verdict_ledger", "stb": "stb_pick_ledger"}.get(table)
+    name = {"verdict": "verdict_ledger", "stb": "stb_pick_ledger",
+            "news": "news_ledger", "market": "market_ledger"}.get(table)
     if not name:
         return []
     try:
@@ -384,11 +618,12 @@ def ledger_rows(table="verdict", limit=1000):
         for row in cur.fetchall():
             rec = dict(zip(cols, row))
             rec.pop("id", None)
-            if "components" in rec:
-                try:
-                    rec["components"] = json.loads(rec["components"] or "{}")
-                except (TypeError, ValueError):
-                    rec["components"] = {}
+            for jcol in ("components", "sources", "event_classes"):
+                if jcol in rec:
+                    try:
+                        rec[jcol] = json.loads(rec[jcol] or "{}")
+                    except (TypeError, ValueError):
+                        rec[jcol] = {}
             out.append(rec)
         return out
     except Exception:

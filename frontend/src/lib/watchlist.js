@@ -5,6 +5,11 @@
 // at once — keeping the STB ↔ Watchlist sell-signal loop consistent.
 export const WATCHLIST_KEY = 'sentinel_quant_watchlist'
 
+// WATCHLIST PAGE — removed from the site; all code preserved (pages/Watchlist.jsx,
+// this file, and every entry point below this flag). To restore: set this to
+// true and uncomment the lazy import + /watchlist route in App.jsx.
+export const WATCHLIST_ENABLED = false
+
 const num = v => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null)
 
 // Adds a pick to the watchlist, carrying the exact entry/stop/target levels it

@@ -1,6 +1,9 @@
 import { useState, useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
-import { addPickToWatchlist } from '../lib/watchlist'
+
+// One place builds the STB -> Analyze link, so every entry point is identical.
+const analyzePath = (ticker) => `/symbol/${encodeURIComponent(String(ticker || '').trim().toUpperCase())}?side=long`
+import { addPickToWatchlist, WATCHLIST_ENABLED } from '../lib/watchlist'
 
 // SYMBOLS TO BUY — Fundamental long-term picks (6-12 week holds).
 // Powered by generate_fundamental_picks() — separate from the paper trading system.
@@ -357,7 +360,8 @@ function ConvictionRow({ p, tier }) {
             : 'text-neutral-300 border-neutral-600/50 bg-neutral-700/30'
         }`}>{tier === 'BUY' ? 'Buy' : 'Scale'}</span>
         <Link
-          to={`/symbol/${p.ticker}?side=long`}
+          to={analyzePath(p.ticker)}
+          state={{ pick: p }}
           className={`font-bold text-base hover:underline truncate ${accent}`}
         >{p.ticker}</Link>
       </div>
@@ -417,7 +421,7 @@ function BuyToday({ picks }) {
           <p className="text-sm text-rose-300/90 font-bold">Nothing qualifies today.</p>
           <p className="text-[11px] text-neutral-500 mt-1 leading-snug">
             {ratedCount} picks were graded and none cleared the entry, confidence and event-risk bars
-            simultaneously. Forcing a trade into that is how a good watchlist becomes a bad month.
+            simultaneously. Forcing a trade into that is how a good list becomes a bad month.
             Cash is the position until a setup repairs.
           </p>
         </div>
@@ -583,11 +587,13 @@ function PickRow({ p, rank, cash, expanded, onToggle, qhfSig }) {
           >▶</span>
           <span className="text-neutral-600 text-xs font-mono w-4 text-right shrink-0">{rank}</span>
           <Link
-            to={`/symbol/${p.ticker}?side=long`}
+            to={analyzePath(p.ticker)}
+          state={{ pick: p }}
             onClick={e => e.stopPropagation()}
-            className="font-bold text-white text-base group-hover:text-neutral-300 hover:underline truncate"
+            title={`Open ${p.ticker} analysis`}
+            className="font-bold text-white text-base underline decoration-neutral-600 underline-offset-4 hover:decoration-white truncate py-1 pr-2"
           >
-            {p.ticker}
+            {p.ticker}<span className="ml-1 text-neutral-500 text-xs font-normal">→</span>
           </Link>
         </div>
 
@@ -687,6 +693,13 @@ function PickRow({ p, rank, cash, expanded, onToggle, qhfSig }) {
 
           {/* Buy this pick → carry entry/stop/target into the Watchlist sell engine */}
           <div className="mt-3 flex items-center gap-3">
+            <Link
+              to={analyzePath(p.ticker)}
+              state={{ pick: p }}
+              onClick={e => e.stopPropagation()}
+              className="px-4 py-2 rounded-lg font-bold text-xs border border-neutral-600 text-white hover:bg-neutral-800 transition-colors"
+            >Open full analysis →</Link>
+            {WATCHLIST_ENABLED && (<>
             <button
               onClick={e => { e.stopPropagation(); setWlState(addPickToWatchlist(p)) }}
               disabled={wlState === 'added' || wlState === 'exists'}
@@ -711,6 +724,7 @@ function PickRow({ p, rank, cash, expanded, onToggle, qhfSig }) {
             <span className="text-[11px] text-neutral-500">
               Carries stop {fmtPrice(p.stop_loss)} &amp; target {fmtPrice(p.target_price)} for automatic SELL alerts.
             </span>
+            </>)}
           </div>
         </div>
       )}

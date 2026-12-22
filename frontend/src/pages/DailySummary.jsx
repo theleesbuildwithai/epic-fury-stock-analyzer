@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useMemo, Component } from 'react'
+import { WATCHLIST_ENABLED } from '../lib/watchlist'
 import { Link } from 'react-router-dom'
 
 // DAILY SUMMARY — the session read, not a leaderboard.
@@ -400,7 +401,7 @@ export default function DailySummary() {
     if (inFlight.current) return        // never stack requests
     inFlight.current = true
     setRefreshing(true)
-    const wl = getWatchlistTickers()
+    const wl = WATCHLIST_ENABLED ? getWatchlistTickers() : ''
     const url = wl ? `/api/daily-summary?watchlist=${encodeURIComponent(wl)}` : '/api/daily-summary'
     const j = await fetchJSON(url)
     if (j && (Array.isArray(j.gainers) || Array.isArray(j.losers))) {
@@ -496,9 +497,11 @@ export default function DailySummary() {
         <div className="space-y-6">
           <PanelBoundary label="Session Read"><SessionRead data={data} /></PanelBoundary>
 
-          <PanelBoundary label="Watchlist">
-            <WatchlistPanel rows={data?.watchlist_summary} marketOpen={!!data?.market_open} />
-          </PanelBoundary>
+          {WATCHLIST_ENABLED && (
+            <PanelBoundary label="Watchlist">
+              <WatchlistPanel rows={data?.watchlist_summary} marketOpen={!!data?.market_open} />
+            </PanelBoundary>
+          )}
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <PanelBoundary label="Leaders">

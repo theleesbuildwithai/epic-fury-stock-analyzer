@@ -5017,6 +5017,20 @@ def _analyze_store(ticker: str, period: str, report: dict, auto: bool = False,
                     ticker, report.get("decision"),
                     forecast=report.get("forecast"),
                     price=(report.get("latest") or {}).get("price")))
+                # The news and market reads the verdict was built on — scored
+                # later so the learner can measure what actually predicted.
+                try:
+                    from predictions.verdict_ledger import record_news, record_market
+                    _inf = report.get("info") or {}
+                    wrote = bool(record_news(
+                        ticker, report.get("news_sentiment"),
+                        sector=_inf.get("sector"),
+                        price=(report.get("latest") or {}).get("price"))) or wrote
+                    wrote = bool(record_market(
+                        report.get("news_sentiment"), report.get("geo_risk"),
+                        report.get("tariff_risk"), report.get("event_intelligence"))) or wrote
+                except Exception as _nle:
+                    logger.debug(f"news ledger non-fatal: {_nle}")
             wrote = bool(score_pending(ticker, report.get("chart_data") or [])) or wrote
         except Exception as _vle:
             logger.debug(f"verdict ledger non-fatal: {_vle}")
@@ -5689,6 +5703,13 @@ def system_health(request: Request):
         pass
     try:
         out["stb_fill"] = _stb_fill_status()
+        try:
+            from predictions.self_learning import state_report as _sr_h
+            _ls = _sr_h()
+            out["learning"] = {k: _ls.get(k) for k in (
+                "enabled", "version", "at_baseline", "last_cycle_at", "rows")}
+        except Exception:
+            out["learning"] = {"enabled": None}
     except Exception:
         pass
     return out
@@ -6126,6 +6147,110 @@ def _verdict_ledger_autosweep():
                 logger.info(f"ledger autosweep: scored {_swept} matured verdicts")
         except Exception as _vse:
             logger.debug(f"ledger autosweep non-fatal: {_vse}")
+        # Learn from whatever was just scored. Runs every cycle, traffic or not.
+        try:
+            _run_learning_cycle()
+        except Exception as _lce:
+            logger.debug(f"learning cycle non-fatal: {_lce}")
+
+
+def _learning_benchmark():
+    """Index closes for the learner: [(date, close)]. One request per cycle
+    (6 h); the resident quant-engine series is used when it is already there."""
+    try:
+        import analysis.quant_engine as _qe_lb
+        ent = (getattr(_qe_lb, "_PRICE_DATA_LASTGOOD", None) or {}).get("SPY")
+        df = ent.get("df") if isinstance(ent, dict) else ent
+        if df is not None and "Close" in getattr(df, "columns", []):
+            sr = df["Close"].dropna()
+            if len(sr) >= 200:
+                return [(str(i)[:10], float(v)) for i, v in sr.items()]
+    except Exception:
+        pass
+    try:
+        from analysis.market_data import get_historical_data
+        hist = get_historical_data("SPY", "1y") or []
+        return [(str(p.get("date"))[:10], p.get("close")) for p in hist
+                if isinstance(p, dict) and p.get("date") and p.get("close")]
+    except Exception:
+        return []
+
+
+_learning_state = {"running": False, "last": None}
+
+
+def _learned_params_safe():
+    """Active self-learned parameters, or None (= hand-set baseline)."""
+    try:
+        from predictions.self_learning import active_params
+        return active_params()
+    except Exception:
+        return None
+
+
+def _run_learning_cycle():
+    """One self-learning cycle: score the market ledger, run every learner,
+    store a new parameter version when something changed. Never raises."""
+    if _learning_state["running"]:
+        return _learning_state.get("last")
+    _learning_state["running"] = True
+    try:
+        from predictions.self_learning import run_cycle
+        res = run_cycle(benchmark_series=_learning_benchmark())
+        _learning_state["last"] = res
+        if res.get("changed"):
+            logger.info(f"self-learning v{res.get('version')}: " + " | ".join(res.get("changes") or []))
+            try:
+                from predictions.db_persistence import request_backup as _rb_lc
+                _rb_lc("self-learning")
+            except Exception:
+                pass
+        return res
+    except Exception as _e:
+        logger.debug(f"learning cycle non-fatal: {_e}")
+        return None
+    finally:
+        _learning_state["running"] = False
+
+
+def _stb_pregrade_loop():
+    """Grade the Symbols-to-Buy list without waiting for a visitor: a new UTC
+    day (or a rebuilt list) otherwise shows "Grading" to the first person in.
+    Zero network here — it only queues tickers for the paced fill worker."""
+    import time as _t_pg
+    _t_pg.sleep(420)
+    while True:
+        try:
+            # Serving the list in-process does everything a visit does: queues
+            # ungraded names for the paced fill worker and writes the day's
+            # pick-ledger rows. Served from cache — no upstream requests here.
+            class _C: host = "127.0.0.1"
+            class _R: client = _C()
+            api_symbols_to_buy(_R(), force_refresh=False)
+        except Exception as _pge:
+            logger.debug(f"stb pregrade non-fatal: {_pge}")
+        _t_pg.sleep(900)
+
+
+try:
+    threading.Thread(target=_stb_pregrade_loop, daemon=True, name="stb-pregrade").start()
+except Exception:
+    pass
+
+
+@app.get("/api/learning-state")
+def learning_state(request: Request):
+    """What the self-learning layer has learned, from what evidence, and every
+    change it has made to itself."""
+    check_rate_limit(request.client.host)
+    try:
+        from predictions.self_learning import state_report
+        from fastapi.encoders import jsonable_encoder
+        out = state_report()
+        out["cycle_running"] = bool(_learning_state["running"])
+        return JSONResponse(content=jsonable_encoder(out))
+    except Exception as _e:
+        return {"ok": False, "error": str(_e)[:200]}
 
 
 try:
@@ -6165,7 +6290,7 @@ def verdict_ledger_rows(request: Request, table: str = "verdict", limit: int = 5
     """Row-level read of a ledger: table=verdict (System Decisions) or
     table=stb (Symbols-to-Buy picks). Newest first. Always HTTP 200."""
     check_rate_limit(request.client.host)
-    if table not in ("verdict", "stb"):
+    if table not in ("verdict", "stb", "news", "market"):
         raise HTTPException(status_code=400, detail="Invalid table")
     try:
         from predictions.verdict_ledger import ledger_rows
@@ -6204,6 +6329,7 @@ def market_news(request: Request):
                 geo=assess_geopolitical_risk(),
                 tariff=assess_tariff_risk(),
                 events=_gei(),
+                learned=_learned_params_safe(),
             )
         except Exception as _mse:
             logger.debug(f"market stance soft-fail: {_mse}")
@@ -9709,6 +9835,21 @@ def api_symbols_to_buy(request: Request, force_refresh: bool = False):
         # Each pick takes the System Decision and entry call of its Analyze
         # day record, so this page and the Analyze page always agree.
         formatted_longs, _verdicts = _stb_unify_served(formatted_longs)
+
+        # Learned rank edge: the pick features that have gone with the picks
+        # that beat the index nudge the order (bounded ±8 confidence points;
+        # empty until the pick ledger has enough scored history). The
+        # confidence shown is never altered.
+        try:
+            from predictions.self_learning import stb_edges
+            _edges = stb_edges(formatted_longs)
+            if _edges:
+                for _p in formatted_longs:
+                    _p["learned_edge"] = _edges.get(str(_p.get("ticker") or "").upper(), 0.0)
+                formatted_longs.sort(
+                    key=lambda q: -((q.get("confidence") or 0) + (q.get("learned_edge") or 0)))
+        except Exception as _lee:
+            logger.debug(f"stb learned edge non-fatal: {_lee}")
 
         # Re-sequence ranks after any drops
         for _i, _p in enumerate(formatted_longs):

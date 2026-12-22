@@ -8,7 +8,10 @@ import ErrorBoundary from './components/ErrorBoundary'
 // Route-level code splitting: each page ships in its own chunk and loads on
 // demand, so the initial bundle stays small instead of one ~830 kB blob.
 const Home              = lazy(() => import('./pages/Home'))
-const Watchlist         = lazy(() => import('./pages/Watchlist'))
+// WATCHLIST PAGE — removed from the site (code preserved in pages/Watchlist.jsx); restore by
+// uncommenting this import and the /watchlist route below, and setting
+// WATCHLIST_ENABLED = true in lib/watchlist.js.
+// const Watchlist      = lazy(() => import('./pages/Watchlist'))
 const ExtraResources    = lazy(() => import('./pages/ExtraResources'))
 const News              = lazy(() => import('./pages/News'))
 const DailySummary      = lazy(() => import('./pages/DailySummary'))
@@ -41,7 +44,9 @@ export default function App() {
         <Routes>
           <Route path="/" element={<Home />} />
 
+          {/* WATCHLIST ROUTE — removed; restore by uncommenting and re-enabling the import above
           <Route path="/watchlist" element={<Watchlist />} />
+          */}
           <Route path="/extra-resources" element={<ExtraResources />} />
           <Route path="/news" element={<News />} />
           <Route path="/daily-summary" element={<DailySummary />} />

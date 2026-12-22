@@ -48,7 +48,7 @@ DB_PATH = os.environ.get("DB_PATH", "predictions.db")
 
 # Tables whose rows are the system's track record. They are append-mostly and
 # keyed UNIQUE(ticker, date), which is what makes a row-level merge safe.
-LEDGER_TABLES = ("verdict_ledger", "stb_pick_ledger")
+LEDGER_TABLES = ("verdict_ledger", "stb_pick_ledger", "news_ledger", "market_ledger")
 
 BACKUP_DEBOUNCE_SECONDS = 45      # let a burst of writes settle into one upload
 MIN_BACKUP_INTERVAL_SECONDS = 300  # floor between automatic backups

@@ -1,4 +1,5 @@
 import { Link, useLocation } from 'react-router-dom'
+import { WATCHLIST_ENABLED } from '../lib/watchlist'
 
 export default function Navbar() {
   const location = useLocation()
@@ -78,6 +79,7 @@ export default function Navbar() {
             >
               About
             </Link>
+{WATCHLIST_ENABLED && (
             <Link
               to="/watchlist"
               className={`px-4 py-1.5 rounded-full text-sm font-medium transition-all ${
@@ -88,6 +90,7 @@ export default function Navbar() {
             >
               Watchlist
             </Link>
+            )}
             <Link
               to="/symbols-to-buy"
               className={`px-4 py-1.5 rounded-full text-sm font-bold transition-all ${

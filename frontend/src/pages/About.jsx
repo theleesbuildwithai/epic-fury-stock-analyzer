@@ -20,7 +20,7 @@ const SHIPPED_FACTS = [
   ['2', 'independent price sources'],
   ['6', 'quote fallback layers'],
   ['7d', 'earnings blackout window'],
-  ['11', 'test suites gate every deploy'],
+  ['16', 'test suites gate every deploy'],
   ['1', 'verdict per page — never two'],
 ]
 
@@ -339,6 +339,103 @@ function LedgerLoopGraphic() {
   )
 }
 
+// ── Self-learning — static description of the learning loop and its rules ────
+const LEARN_STEPS = [
+  ['RECORD', 'every verdict, pick, news read and market read is written down the day it is made'],
+  ['SCORE', 'each is graded against what the price did, net of the index, at fixed horizons'],
+  ['LEARN', 'what predicted gains weight; what misled loses it'],
+  ['PROVE', 'a change must beat the old setting on calls it has never seen'],
+  ['APPLY', 'in small bounded steps, logged with the evidence behind it'],
+  ['RE-TEST', 'a change that does worse on new calls is rolled back automatically'],
+]
+
+const LEARN_AREAS = [
+  ['Analyze', [
+    'How much each of the five scanners counts toward the verdict',
+    'Whether a stated 60% chance really comes true 60% of the time',
+    'How high the bar for a bullish call should be',
+    'Names it has repeatedly misjudged, stepped one notch toward Hold',
+    'Conditions under which its bullish reads have reliably lost',
+  ]],
+  ['News', [
+    'Whether the stock\u2019s own headlines, its sector or the market tape predicted the move',
+    'Which sources have been right, and which have misled',
+    'Whether a geopolitical alarm was actually followed by a weaker index',
+    'Whether its event reads moved the market the way history suggested',
+  ]],
+  ['Symbols to Buy', [
+    'Which pick traits went with the picks that beat the index',
+    'Whether promoting a clean entry to Buy has actually paid',
+    'Every pick shares the Analyze verdict, so what Analyze learns applies here the same day',
+  ]],
+]
+
+const LEARN_RULES = [
+  ['Measured against the index', 'A falling market is not mistaken for bad stock calls, nor a rising one for skill.'],
+  ['No evidence, no change', 'Every setting starts at its hand-set value and moves only as far as the scored record supports.'],
+  ['Proof before adoption', 'Train on the past, skip a full horizon, test on what came after. Fail the test, keep the old setting.'],
+  ['Bounded and gradual', 'Each setting has hard limits and moves a fraction of the way per cycle. No single week can rewrite the engine.'],
+  ['Capital first', 'Learning can re-weigh evidence and remove a bullish call. It cannot switch off the earnings gate, the entry-timing cap or any other guard.'],
+  ['Self-correcting', 'A learned setting that underperforms on later calls is reversed and paused, without anyone stepping in.'],
+]
+
+function LearningLoopGraphic() {
+  return (
+    <div className="mt-4 bg-neutral-950/60 border border-neutral-800/60 rounded-lg p-4" role="img"
+         aria-label="The learning loop: record, score, learn, prove, apply, re-test">
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-2">
+        {LEARN_STEPS.map(([name, sub], i) => (
+          <div key={name} className="bg-neutral-900/60 border border-neutral-800 rounded-lg px-3 py-3">
+            <div className="text-[9px] font-mono text-neutral-600 mb-1">{String(i + 1).padStart(2, '0')}</div>
+            <div className="text-[10px] font-bold text-neutral-200 font-mono tracking-wide">{name}</div>
+            <div className="text-[9px] text-neutral-500 mt-1 leading-snug">{sub}</div>
+          </div>
+        ))}
+      </div>
+      <div className="flex items-center gap-2 mt-3">
+        <div className="flex-1 h-px bg-neutral-800" />
+        <span className="text-[9px] font-mono text-neutral-500">RUNS EVERY SIX HOURS — NO ONE IN THE LOOP</span>
+        <div className="flex-1 h-px bg-neutral-800" />
+      </div>
+    </div>
+  )
+}
+
+function LearningAreasGraphic() {
+  return (
+    <div className="mt-4 grid grid-cols-1 lg:grid-cols-3 gap-3">
+      {LEARN_AREAS.map(([area, items]) => (
+        <div key={area} className="bg-neutral-950/60 border border-neutral-800/60 rounded-lg p-4">
+          <div className="text-[10px] font-mono uppercase tracking-wider text-neutral-500 mb-2">{area} learns</div>
+          <ul className="space-y-1.5">
+            {items.map(it => (
+              <li key={it} className="text-[11px] text-neutral-300 leading-snug flex gap-2">
+                <span className="text-neutral-600 shrink-0">—</span><span>{it}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function LearningRulesGraphic() {
+  return (
+    <div className="mt-4 rounded-lg border border-neutral-800/60 bg-neutral-900/40 p-4">
+      {LEARN_RULES.map(([rule, why]) => (
+        <div key={rule} className="grid grid-cols-[1fr_2fr] gap-x-3 py-2 border-b border-neutral-800/40 last:border-0 items-start">
+          <div className="text-[11px] text-neutral-200 font-semibold leading-snug">{rule}</div>
+          <div className="text-[11px] text-neutral-400 leading-snug">{why}</div>
+        </div>
+      ))}
+      <p className="text-[10px] text-neutral-600 mt-2">
+        Static description of the rules the learning layer runs under. Nothing on this card is live.
+      </p>
+    </div>
+  )
+}
+
 // ── Data sources — approved providers and their roles ──
 const SOURCES = [
   ['Yahoo Finance', 'Primary market data', 'Price history, quotes, fundamentals — the base layer every indicator is computed from.'],
@@ -589,6 +686,36 @@ export default function About() {
             it is made and is graded against what the market actually did.
           </p>
           <LedgerLoopGraphic />
+        </Section>
+
+        <Section title="A System That Teaches Itself">
+          <div className="space-y-3 text-sm text-neutral-300 leading-relaxed">
+            <p>
+              <span className="text-white font-semibold">The ledger is not a scoreboard — it is the teacher.</span>{' '}
+              Every six hours the system reads its own scored record and asks one question of every part of
+              itself: did this help or hurt? What helped is given more say. What misled is given less. No one
+              reviews it, approves it or tunes it by hand.
+            </p>
+            <LearningLoopGraphic />
+            <p>
+              <span className="text-white font-semibold">It learns across the whole site.</span> The Analyze
+              verdict, the news read and the Symbols to Buy list each keep their own record and are each
+              corrected by it.
+            </p>
+            <LearningAreasGraphic />
+            <p>
+              <span className="text-white font-semibold">Most self-tuning systems fool themselves.</span> They
+              mistake luck for skill, fit themselves to last month and call it learning. Ours is built to
+              distrust itself. It changes nothing without evidence, proves every change on calls it has never
+              seen, and reverses any change that stops working. Early on, that means it will often report that
+              it is still collecting evidence. That is the system working, not waiting.
+            </p>
+            <LearningRulesGraphic />
+            <p>
+              The same mistake is not made twice by design: a name the system keeps getting wrong is remembered,
+              a condition that keeps losing becomes a guard, and a source that keeps misleading is given less weight.
+            </p>
+          </div>
         </Section>
 
         <DataSourcesSection />
