@@ -1114,7 +1114,7 @@ def _empty(reason: str) -> dict:
 
 def compute_timing(closes, volumes=None, benchmark_closes=None, sector=None,
                    news=None, earnings_days=None, expected_price=None,
-                   now=None) -> dict:
+                   now=None, signal_trust=None) -> dict:
     """Score short-term entry quality, build an entry plan, and flag event risk.
 
     Performs NO network I/O. Never raises.
@@ -1130,6 +1130,10 @@ def compute_timing(closes, volumes=None, benchmark_closes=None, sector=None,
                            supplied, a series that disagrees by more than 5% is
                            rejected as corrupt and the symbol returns UNRATED.
         now:               Date override for deterministic testing.
+        signal_trust:      Optional {signal name: multiplier} from the
+                           self-learning layer. Each multiplier scales that
+                           signal's weight and is clamped to 0.6-1.4; anything
+                           else is ignored. None = the hand-set weights.
 
     Returns:
         A JSON-safe dict. On any failure it returns the neutral UNRATED result
@@ -1176,10 +1180,16 @@ def compute_timing(closes, volumes=None, benchmark_closes=None, sector=None,
             "gap_risk": _sig_gap_risk(c),
         }
 
+        trust = signal_trust if isinstance(signal_trust, dict) else {}
         num = den = 0.0
+        num0 = den0 = 0.0          # the same average on the hand-set weights
         signals = []
         bull = bear = 0
         for name, w in SIGNAL_WEIGHTS.items():
+            w0 = w
+            _tm = _finite(trust.get(name))
+            if _tm is not None and _tm > 0:
+                w = round(w * _clamp(_tm, 0.6, 1.4), 4)
             s = computed.get(name)
             if not s:
                 continue
@@ -1189,6 +1199,8 @@ def compute_timing(closes, volumes=None, benchmark_closes=None, sector=None,
             p = _clamp(p, 0.0, 1.0)
             num += w * p
             den += w
+            num0 += w0 * p
+            den0 += w0
             if s["state"] == "BULL":
                 bull += 1
             elif s["state"] == "BEAR":
@@ -1204,7 +1216,10 @@ def compute_timing(closes, volumes=None, benchmark_closes=None, sector=None,
             })
 
         # ── Gate 2: signal coverage. Too few signals = no publishable grade. ─
-        total_w = sum(SIGNAL_WEIGHTS.values())
+        total_w = sum(
+            w * (_clamp(_finite(trust.get(n)), 0.6, 1.4)
+                 if (_finite(trust.get(n)) or 0) > 0 else 1.0)
+            for n, w in SIGNAL_WEIGHTS.items())
         coverage = (den / total_w) if total_w > 0 else 0.0
         if den <= 0 or coverage < _MIN_WEIGHT_COVERAGE:
             res = _empty("insufficient_signal_coverage")
@@ -1215,6 +1230,12 @@ def compute_timing(closes, volumes=None, benchmark_closes=None, sector=None,
                                       _CONF_TILT_MIN, _CONF_TILT_MAX)
             return res
 
+        # Learned signal trust may make the entry read MORE cautious, never
+        # less: the score is the lower of the trusted and the hand-set average.
+        # (A higher score could lift an AVOID to WAIT and so release a verdict
+        # the timing cap was holding back.)
+        if den0 > 0 and (num / den) > (num0 / den0):
+            num, den = num0, den0
         score = _clamp((num / den) * 100.0, 0.0, 100.0)
         if score >= 70:
             grade = "BUY_NOW"

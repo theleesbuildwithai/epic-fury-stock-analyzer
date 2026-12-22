@@ -356,6 +356,8 @@ const LEARN_AREAS = [
     'How high the bar for a bullish call should be',
     'Names it has repeatedly misjudged, stepped one notch toward Hold',
     'Conditions under which its bullish reads have reliably lost',
+    'Whether the market calls for a different mix: calm, mixed and stressed tapes each keep their own record',
+    'How often calls that looked like this one were right, which sets how much conviction it states',
   ]],
   ['News', [
     'Whether the stock\u2019s own headlines, its sector or the market tape predicted the move',
@@ -366,6 +368,8 @@ const LEARN_AREAS = [
   ['Symbols to Buy', [
     'Which pick traits went with the picks that beat the index',
     'Whether promoting a clean entry to Buy has actually paid',
+    'Which of the fourteen entry-timing signals earned their weight, each scored on its own',
+    'How far a stop and a target should sit for a quiet, an average and a volatile stock',
     'Every pick shares the Analyze verdict, so what Analyze learns applies here the same day',
   ]],
 ]
@@ -377,6 +381,15 @@ const LEARN_RULES = [
   ['Bounded and gradual', 'Each setting has hard limits and moves a fraction of the way per cycle. No single week can rewrite the engine.'],
   ['Capital first', 'Learning can re-weigh evidence and remove a bullish call. It cannot switch off the earnings gate, the entry-timing cap or any other guard.'],
   ['Self-correcting', 'A learned setting that underperforms on later calls is reversed and paused, without anyone stepping in.'],
+  ['Champion and challenger', 'A new set of weights that passes the test is still not used. It runs in shadow beside the live set and takes over only after it wins on calls made after it was proposed.'],
+  ['Many tries, one bar', 'When fourteen signals are tested at once, a few will look good by chance. The bar rises with the number of tries, so luck is not promoted.'],
+]
+
+const LEARN_EVIDENCE = [
+  ['Live record', 'Every verdict a visitor sees and every pick the list publishes, scored against the index.'],
+  ['Shadow verdicts', 'After each close the full engine also grades a broad list of liquid names nobody asked about, and records each call. Same engine, same rules, many more graded calls.'],
+  ['Historical replay', 'The price-based engines are re-run on years of past dates, each seeing only what was known that day, then scored on what followed. Counted at half weight, and only for what can be replayed honestly: news and fundamentals are never back-filled.'],
+  ['Price paths', 'Every pick is followed day by day to its stop, its target or the end of the holding window, so the levels themselves are graded, not just the direction.'],
 ]
 
 function LearningLoopGraphic() {
@@ -414,6 +427,19 @@ function LearningAreasGraphic() {
               </li>
             ))}
           </ul>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function LearningEvidenceGraphic() {
+  return (
+    <div className="my-3 grid sm:grid-cols-2 gap-2">
+      {LEARN_EVIDENCE.map(([name, text]) => (
+        <div key={name} className="bg-black/40 border border-neutral-800 rounded-lg p-3">
+          <div className="text-[11px] font-bold text-emerald-300 mb-1">{name}</div>
+          <div className="text-[11px] text-neutral-400 leading-snug">{text}</div>
         </div>
       ))}
     </div>
@@ -703,6 +729,18 @@ export default function About() {
               corrected by it.
             </p>
             <LearningAreasGraphic />
+            <p>
+              <span className="text-white font-semibold">A teacher needs enough examples.</span> A handful of
+              graded calls a day is too few to learn from, so the record is fed from four places.
+            </p>
+            <LearningEvidenceGraphic />
+            <p>
+              <span className="text-white font-semibold">Stops and targets are measured, not guessed.</span>{' '}
+              Each pick{'\u2019'}s stop and target are set from how much that stock actually moves: a quiet
+              stock gets a closer stop than a volatile one, and the target sits where the stock can realistically
+              reach inside the holding window. The distances are tested on replayed price paths and change only
+              when a different setting did better on a year it had never seen.
+            </p>
             <p>
               <span className="text-white font-semibold">Most self-tuning systems fool themselves.</span> They
               mistake luck for skill, fit themselves to last month and call it learning. Ours is built to

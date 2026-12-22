@@ -140,7 +140,10 @@ check("restored rows intact", rows() == (2, 1), rows())
 chart = [{"date": f"2026-11-{d:02d}", "close": 100.0 + d} for d in range(1, 31)] + \
         [{"date": f"2026-12-{d:02d}", "close": 140.0} for d in range(1, 15)]
 n = vl.score_pending("AAA", chart, as_of="2026-12-15")
-check("score_pending updates both ledgers", n == 2, n)
+# Two outcome updates plus the pick's exit settling (the series reaches its 140 target).
+check("score_pending updates both ledgers", n == 3, n)
+check("the pick's exit is settled at its target",
+      [r for r in vl.ledger_rows("stb") if r["ticker"] == "AAA"][0].get("exit_result") == "target")
 r = [x for x in vl.ledger_rows("stb") if x["ticker"] == "AAA"][0]
 check("stb 7d outcome = +9%", abs(r["outcome_7"] - 9.0) < 1e-6, r)
 check("stb 30d outcome = +40%", abs(r["outcome_30"] - 40.0) < 1e-6, r)

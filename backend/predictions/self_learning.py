@@ -18,6 +18,15 @@ those scored rows into bounded parameter changes, with no human in the loop:
   News      blend of stock / market / sector tone, per-source trust,
             geopolitical alarm level, event-reaction gain
   STB       rank tilt from the pick features that predicted pick returns
+            stop / target distances learned from replayed price paths
+  Signals   trust in each of the 14 entry-timing signals, scored one by one
+  Regime    a separate component-weight set for each market regime, kept only
+            when it beats the all-weather set in that regime out of sample
+  Confidence  a model of "calls like this one have been right x% of the
+            time", used to scale conviction
+  Evidence  years of point-in-time replayed reads (predictions.replay) sit
+            beside the live ledgers, at half weight, for the inputs that can
+            be replayed honestly (price-based ones only)
 
 Discipline (this is what keeps "learning" from being curve-fitting):
   * Outcomes are measured against the index, so a falling market is not
@@ -28,6 +37,12 @@ Discipline (this is what keeps "learning" from being curve-fitting):
     little evidence there is. No evidence = exactly the prior.
   * Weights and calibration must also win a purged walk-forward test (train
     on the past, embargo one horizon, test on the future) before adoption.
+  * Champion / challenger: a new weight set that passes the walk-forward
+    test is not adopted yet. It runs in shadow beside the live set and is
+    promoted only after it has beaten the live set on live calls made AFTER
+    it was proposed.
+  * When many things are tested at once (the 14 signals), the bar is set by
+    false-discovery control, so more tries do not mean more false finds.
   * Parameters move a third of the way per cycle, inside hard bounds.
   * Adopted weights/calibration are re-tested on rows dated after adoption
     and rolled back automatically when they do worse than the prior.
@@ -63,12 +78,17 @@ PRIOR = {
     "geo_scores": {"CRITICAL": 25.0, "ELEVATED": 40.0},
     "event_gain": 1.0,
     "stb_tilt": {},
+    "signal_trust": {},
+    "exits": {"low": {"a": 11.0, "b": 15.0}, "mid": {"a": 10.0, "b": 15.0},
+              "high": {"a": 8.0, "b": 15.0}},
+    "regime_weights": {},
+    "meta_model": {"active": False, "intercept": 0.0, "coef": [0.0] * 8},
     "meta": {},
 }
 
 # Hard bounds — enforced when a proposal is made AND again when it is applied.
 W_REL_LO, W_REL_HI = 0.5, 1.6          # each weight vs its prior
-CAL_A, CAL_B = (-0.6, 0.6), (0.4, 1.4)
+CAL_A, CAL_B = (-0.6, 0.6), (0.1, 1.4)
 SHIFT_MAX = 6.0
 BLEND_REL = (0.5, 1.6)
 TRUST = (0.6, 1.4)
@@ -79,6 +99,23 @@ STEP = 0.34                            # fraction of the gap closed per cycle
 HALF_LIFE_DAYS = 180.0
 BUY_INTENT, SELL_INTENT = 58.0, 42.0   # prior ACCUMULATE line / HOLD floor
 STB_FEATURES = ("confidence", "fundamental_score", "timing_score", "composite")
+SIGNAL_TRUST = (0.6, 1.4)
+REGIMES = ("RISK_ON", "NEUTRAL", "RISK_OFF")
+META_N = 8                              # len(decision_engine.META_FEATURES)
+META_COEF = 1.5
+REPLAY_WEIGHT = 0.5                     # a replayed read counts half a live one
+REPLAY_HALF_LIFE = 365.0
+CHALLENGER_MIN_DAYS = 10                # a challenger must run this long in shadow
+CHALLENGER_MAX_DAYS = 90
+FDR_Q = 0.10
+
+
+def _signal_names():
+    try:
+        from analysis.stb_timing import SIGNAL_WEIGHTS
+        return dict(SIGNAL_WEIGHTS)
+    except Exception:
+        return {}
 
 _GUARD_CANDIDATES = (
     [("%s<=%d" % (c, cut), c, cut) for c in COMPONENTS for cut in (35, 45)]
@@ -202,11 +239,17 @@ def evidence_weights(rows, today):
     The sum of weights is the evidence count used everywhere."""
     counts = {}
     for r in rows:
-        counts[_week(r["date"])] = counts.get(_week(r["date"]), 0) + 1
+        k = (_week(r["date"]), bool(r.get("replay")))
+        counts[k] = counts.get(k, 0) + 1
     out = []
     for r in rows:
-        rec = 0.5 ** (_age_days(r["date"], today) / HALF_LIFE_DAYS)
-        out.append(rec / math.sqrt(counts[_week(r["date"])]))
+        # Replayed reads are counted in their own weekly clusters (so they can
+        # never dilute a live row), decay more slowly and count half.
+        if r.get("replay"):
+            rec = REPLAY_WEIGHT * 0.5 ** (_age_days(r["date"], today) / REPLAY_HALF_LIFE)
+        else:
+            rec = 0.5 ** (_age_days(r["date"], today) / HALF_LIFE_DAYS)
+        out.append(rec / math.sqrt(counts[(_week(r["date"]), bool(r.get("replay")))]))
     return out
 
 
@@ -263,9 +306,12 @@ def add_excess(rows, horizons, bench):
         key = "outcome_%d" % h
         cohort = {}
         for r in rows:
-            if r.get(key) is not None:
+            if r.get(key) is not None and not r.get("replay"):
                 cohort.setdefault(_week(r["date"]), []).append(r[key])
         for r in rows:
+            if r.get("replay"):
+                r.setdefault("ex_%d" % h, None)   # measured when the row was replayed
+                continue
             o = r.get(key)
             ex = None
             if o is not None:
@@ -372,6 +418,40 @@ def sanitize(params):
             if v:
                 tilt[f] = round(_clamp(v, -TILT_MAX, TILT_MAX), 3)
     out["stb_tilt"] = tilt
+    trust_s = {}
+    if isinstance(p.get("signal_trust"), dict):
+        names = _signal_names()
+        for n, v in p["signal_trust"].items():
+            v = _num(v)
+            if n in names and v is not None and abs(v - 1.0) >= 0.01:
+                trust_s[n] = round(_clamp(v, *SIGNAL_TRUST), 4)
+    out["signal_trust"] = trust_s
+    try:
+        from analysis.exit_levels import sanitize as _ex_san
+        out["exits"] = _ex_san(p.get("exits"))
+    except Exception:
+        out["exits"] = json.loads(json.dumps(PRIOR["exits"]))
+    rw = {}
+    if isinstance(p.get("regime_weights"), dict):
+        for rg in REGIMES:
+            w = p["regime_weights"].get(rg)
+            if isinstance(w, dict) and all(_num(w.get(c)) is not None for c in COMPONENTS):
+                try:
+                    rw[rg] = _norm_weights(w)
+                except Exception:
+                    pass
+    out["regime_weights"] = rw
+    mm = p.get("meta_model") if isinstance(p.get("meta_model"), dict) else {}
+    coef = mm.get("coef") if isinstance(mm.get("coef"), list) else []
+    coef = [_num(c) for c in coef]
+    if len(coef) == META_N and all(c is not None for c in coef):
+        coef = [round(_clamp(c, -META_COEF, META_COEF), 4) for c in coef]
+        icpt = round(_clamp(_num(mm.get("intercept")) or 0.0, -META_COEF, META_COEF), 4)
+        active = bool(mm.get("active")) and any(abs(c) >= 0.01 for c in coef)
+        out["meta_model"] = {"active": active, "intercept": icpt if active else 0.0,
+                             "coef": coef if active else [0.0] * META_N}
+    else:
+        out["meta_model"] = {"active": False, "intercept": 0.0, "coef": [0.0] * META_N}
     out["meta"] = dict(p.get("meta")) if isinstance(p.get("meta"), dict) else {}
     return out
 
@@ -428,7 +508,13 @@ def _split(rows, horizon, key):
 def _composite(row, weights):
     comps = row.get("components") if isinstance(row.get("components"), dict) else {}
     vals = [_num(comps.get(c)) for c in COMPONENTS]
-    if any(v is None for v in vals):
+    if row.get("replay"):
+        # A replayed read has no news / macro / fundamental input: those sit
+        # at neutral, exactly as the engine scores a missing input.
+        if vals[0] is None or vals[1] is None:
+            return None
+        vals = [v if v is not None else 50.0 for v in vals]
+    elif any(v is None for v in vals):
         return None
     return sum(v * weights[c] for v, c in zip(vals, COMPONENTS))
 
@@ -451,9 +537,12 @@ def _component_ics(rows, key, today):
     n_eff = sum(ws)
     out = {}
     for c in COMPONENTS:
-        ic = spearman([_num((r.get("components") or {}).get(c)) for r in rows],
-                      [r.get(key) for r in rows])
-        out[c] = (ic, shrink(ic, n_eff, 30.0) if significant(ic, n_eff) else 0.0)
+        xs = [_num((r.get("components") or {}).get(c)) for r in rows]
+        ic = spearman(xs, [r.get(key) for r in rows])
+        # Evidence behind THIS component: only rows that carry it (a replayed
+        # read says nothing about news, macro or fundamentals).
+        n_c = sum(w for x, w in zip(xs, ws) if x is not None)
+        out[c] = (ic, shrink(ic, n_c, 30.0) if significant(ic, n_c) else 0.0)
     return out, n_eff
 
 
@@ -834,6 +923,415 @@ def learn_stb(stb_rows, today):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Signal trust — each entry-timing signal scored on its own
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _norm_cdf(x):
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _ic_pvalue(ic, n_eff):
+    """Two-sided p-value of a rank correlation given its evidence count."""
+    if ic is None or n_eff <= 3.0:
+        return 1.0
+    if abs(ic) >= 1.0:
+        return 0.0
+    t = abs(ic) * math.sqrt((n_eff - 2.0) / (1.0 - ic * ic))
+    return max(0.0, min(1.0, 2.0 * (1.0 - _norm_cdf(t))))
+
+
+def fdr_pass(pvalues, q=FDR_Q):
+    """Benjamini-Hochberg: which of many simultaneous tests survive at a false
+    discovery rate of q. pvalues: {name: p}. Returns the set of names kept."""
+    items = sorted((p, n) for n, p in pvalues.items() if p is not None)
+    m = len(items)
+    keep_upto = -1
+    for i, (p, _n) in enumerate(items, start=1):
+        if p <= q * i / m:
+            keep_upto = i
+    return {n for _p, n in items[:keep_upto]} if keep_upto > 0 else set()
+
+
+def _sig_score(row, name):
+    sg = row.get("signals")
+    t = sg.get("t") if isinstance(sg, dict) else None
+    return _num(t.get(name)) if isinstance(t, dict) else None
+
+
+def _timing_composite(row, weights, trust):
+    """The entry-timing score recomputed from a row's stored signal scores
+    under a trust set (same weighted average the timing engine takes)."""
+    sg = row.get("signals")
+    t = sg.get("t") if isinstance(sg, dict) else None
+    if not isinstance(t, dict):
+        return None
+    num = den = 0.0
+    for n, w in weights.items():
+        v = _num(t.get(n))
+        if v is None:
+            continue
+        w = w * _clamp(trust.get(n, 1.0), *SIGNAL_TRUST)
+        num += w * v
+        den += w
+    return num / den if den > 0 else None
+
+
+def _trust_from_rows(rows, key, today, names):
+    """{signal: (ic, evidence, p)} for one horizon."""
+    ws = evidence_weights(rows, today)
+    out = {}
+    for n in names:
+        xs = [_sig_score(r, n) for r in rows]
+        n_s = sum(w for x, w in zip(xs, ws) if x is not None)
+        ic = spearman(xs, [r.get(key) for r in rows])
+        out[n] = (ic, n_s, _ic_pvalue(ic, n_s))
+    return out
+
+
+def _trust_proposal(stats):
+    """Signals that survive false-discovery control → trust multipliers."""
+    keep = fdr_pass({n: p for n, (ic, _e, p) in stats.items() if ic is not None})
+    out = {}
+    for n in keep:
+        ic, n_s, _p = stats[n]
+        out[n] = _clamp(math.exp(8.0 * shrink(ic, n_s, 40.0)), *SIGNAL_TRUST)
+    return out
+
+
+def learn_signal_trust(rows, today):
+    """Which of the 14 entry-timing signals actually went with the stocks that
+    then beat the index. A signal that predicted gains weight; one that
+    pointed the wrong way loses it (never below 0.6x, never inverted)."""
+    names = _signal_names()
+    key = "ex_30"
+    have = [r for r in rows if r.get(key) is not None and isinstance(r.get("signals"), dict)
+            and isinstance(r["signals"].get("t"), dict)]
+    ev = {"rows": len(have), "signals": {}, "validated": None}
+    if not names or not have:
+        return {"proposal": None, "status": "insufficient", "evidence": ev}
+    n_eff = sum(evidence_weights(have, today))
+    ev["evidence"] = round(n_eff, 1)
+    stats = _trust_from_rows(have, key, today, names)
+    for n, (ic, n_s, p) in stats.items():
+        ev["signals"][n] = {"ic": round(ic, 3) if ic is not None else None,
+                            "evidence": round(n_s, 1), "p": round(p, 4)}
+    if n_eff < 25.0:
+        return {"proposal": None, "status": "insufficient", "evidence": ev}
+    proposal = _trust_proposal(stats)
+    ev["kept"] = sorted(proposal)
+    sp = _split(have, 30, key)
+    if not sp:
+        return {"proposal": None, "status": "insufficient", "evidence": ev}
+    train, test = sp
+    cand = _trust_proposal(_trust_from_rows(train, key, today, names))
+    ys = [r[key] for r in test]
+    ic_new = spearman([_timing_composite(r, names, cand) for r in test], ys)
+    ic_old = spearman([_timing_composite(r, names, {}) for r in test], ys)
+    if ic_new is None or ic_old is None:
+        return {"proposal": None, "status": "insufficient", "evidence": ev}
+    ev["oos_ic_learned"], ev["oos_ic_baseline"] = round(ic_new, 3), round(ic_old, 3)
+    ok = bool(cand) and ic_new >= ic_old + 0.005
+    ev["validated"] = ok
+    if not ok:
+        return {"proposal": {}, "status": "rejected", "evidence": ev}
+    return {"proposal": proposal, "status": "adopt" if proposal else "hold", "evidence": ev}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Exits — stop / target distances learned from replayed price paths
+# ─────────────────────────────────────────────────────────────────────────────
+
+EXIT_MAX_STOP_RATE = 0.25      # a stop that noise hits more than 1 in 4 is too tight
+EXIT_MIN_TARGET_RATE = 0.08    # a target reached less than 1 in 12 is decoration
+
+
+def _cell_stats(acc):
+    n, sm, sq, stops, tgts, days = acc
+    if n <= 1:
+        return None
+    mean = sm / n
+    var = max(0.0, sq / n - mean * mean)
+    sd = math.sqrt(var)
+    return {"n": int(n), "mean_pct": round(mean * 100.0, 2),
+            "sharpe": round(mean / sd, 4) if sd > 0 else 0.0,
+            "stop_rate": round(stops / n, 4), "target_rate": round(tgts / n, 4),
+            "days": round(days / n, 1)}
+
+
+def _sum_cells(grid, halves, bucket):
+    out = {}
+    for h in halves:
+        for key, acc in ((grid.get(h) or {}).get(bucket) or {}).items():
+            cur = out.setdefault(key, [0, 0.0, 0.0, 0, 0, 0])
+            for j in range(6):
+                cur[j] += acc[j]
+    return out
+
+
+def learn_exits(grid, current=None):
+    """Pick, per volatility bucket, the stop and target multiples that gave the
+    best risk-adjusted result on replayed entries — among pairs whose stop is
+    not hit by ordinary noise and whose target is actually reached — and keep
+    it only if it also beats the baseline on the most recent, held-out year."""
+    try:
+        from analysis.exit_levels import BUCKETS, PRIOR as EX_PRIOR
+    except Exception:
+        return {"proposal": None, "status": "insufficient", "evidence": {}}
+    halves = sorted(grid) if isinstance(grid, dict) else []
+    ev = {"periods": len(halves), "buckets": {}}
+    if len(halves) < 4:
+        return {"proposal": None, "status": "insufficient", "evidence": ev}
+    train_h, test_h = halves[:-2], halves[-2:]
+    proposal, any_ev, any_adopt = {}, False, False
+    for bk in BUCKETS:
+        tr, te = _sum_cells(grid, train_h, bk), _sum_cells(grid, test_h, bk)
+        base_key = "%g|%g" % (EX_PRIOR[bk]["a"], EX_PRIOR[bk]["b"])
+        info = {"train_entries": int((tr.get(base_key) or [0])[0]),
+                "test_entries": int((te.get(base_key) or [0])[0]), "validated": None}
+        ev["buckets"][bk] = info
+        b_tr, b_te = _cell_stats(tr.get(base_key) or [0] * 6), _cell_stats(te.get(base_key) or [0] * 6)
+        if b_tr is None or b_te is None or b_tr["n"] < 150 or b_te["n"] < 80:
+            continue
+        any_ev = True
+        info["baseline"] = {"a": EX_PRIOR[bk]["a"], "b": EX_PRIOR[bk]["b"],
+                            "train": b_tr, "test": b_te}
+        best = None
+        for key, acc in tr.items():
+            st = _cell_stats(acc)
+            if st is None or st["n"] < 150:
+                continue
+            if st["stop_rate"] > EXIT_MAX_STOP_RATE or st["target_rate"] < EXIT_MIN_TARGET_RATE:
+                continue
+            # Ties (several multiples clamp to the same real levels) go to the
+            # pair nearest the baseline, so a change is only ever a real one.
+            a_k, b_k = (float(x) for x in key.split("|"))
+            rank = (st["sharpe"], -abs(a_k - EX_PRIOR[bk]["a"]) - abs(b_k - EX_PRIOR[bk]["b"]))
+            if best is None or rank > best[2]:
+                best = (key, st, rank)
+        if best is None:
+            proposal[bk] = dict(EX_PRIOR[bk])
+            continue
+        key, st_tr = best[0], best[1]
+        st_te = _cell_stats(te.get(key) or [0] * 6)
+        a, b = (float(x) for x in key.split("|"))
+        info["candidate"] = {"a": a, "b": b, "train": st_tr, "test": st_te}
+        ok = (key != base_key and st_te is not None and st_te["n"] >= 80
+              and st_te["sharpe"] >= b_te["sharpe"] + 0.01
+              and st_te["mean_pct"] >= b_te["mean_pct"] - 0.2
+              and st_te["stop_rate"] <= EXIT_MAX_STOP_RATE + 0.05)
+        info["validated"] = bool(ok) if key != base_key else None
+        if ok:
+            proposal[bk] = {"a": a, "b": b}
+            any_adopt = True
+        else:
+            proposal[bk] = dict(EX_PRIOR[bk])      # ease back to the baseline
+    if not any_ev:
+        return {"proposal": None, "status": "insufficient", "evidence": ev}
+    return {"proposal": proposal, "status": "adopt" if any_adopt else "hold", "evidence": ev}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Confidence model — "calls like this one have been right x% of the time"
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _meta_xy(rows, today):
+    from analysis.decision_engine import meta_features
+    X, y, w = [], [], []
+    ws = evidence_weights(rows, today)
+    for r, wt in zip(rows, ws):
+        ex = r.get("ex_30")
+        if ex is None or wt <= 0:
+            continue
+        ts = _num(r.get("timing_score"))
+        if ts is None and isinstance(r.get("signals"), dict):
+            ts = _num(r["signals"].get("ts"))
+        X.append(meta_features(r.get("components"), ts, r.get("vol")))
+        y.append(1.0 if ex > 0 else 0.0)
+        w.append(wt)
+    return X, y, w
+
+
+def fit_meta(X, y, w, prior_sd=0.35):
+    """Weighted logistic regression with a Gaussian prior pulling every
+    coefficient to zero (so thin evidence yields 'no opinion'). Newton steps.
+    Returns (intercept, coef list) or None."""
+    try:
+        import numpy as np
+        Xa = np.asarray(X, dtype=float)
+        ya = np.asarray(y, dtype=float)
+        wa = np.asarray(w, dtype=float)
+        if Xa.ndim != 2 or Xa.shape[0] < 30 or Xa.shape[1] != META_N:
+            return None
+        wa = wa / wa.sum() * min(float(wa.sum()), float(len(wa)))   # evidence scale
+        A = np.hstack([np.ones((Xa.shape[0], 1)), Xa])
+        beta = np.zeros(A.shape[1])
+        base = float((wa * ya).sum() / wa.sum())
+        beta[0] = _logit(base)
+        prec = np.full(A.shape[1], 1.0 / prior_sd ** 2)
+        prec[0] = 1e-4                                   # the base rate is free
+        mu = np.zeros(A.shape[1])
+        mu[0] = beta[0]
+        for _ in range(30):
+            z = np.clip(A @ beta, -30, 30)
+            p = 1.0 / (1.0 + np.exp(-z))
+            g = A.T @ (wa * (p - ya)) + prec * (beta - mu)
+            H = (A * (wa * p * (1 - p))[:, None]).T @ A + np.diag(prec)
+            step = np.linalg.solve(H, g)
+            beta = beta - step
+            if float(np.abs(step).sum()) < 1e-7:
+                break
+        if not np.all(np.isfinite(beta)):
+            return None
+        return float(beta[0]), [float(b) for b in beta[1:]]
+    except Exception:
+        return None
+
+
+def _meta_brier(X, y, w, intercept, coef):
+    num = den = 0.0
+    for xs, yy, ww in zip(X, y, w):
+        q = _sigmoid(_clamp(intercept + sum(c * x for c, x in zip(coef, xs)), -30, 30))
+        num += ww * (q - yy) ** 2
+        den += ww
+    return num / den if den > 0 else None
+
+
+def learn_meta(rows, today):
+    """A probability that a stock with this evidence beats the index over the
+    next month. Kept only when it forecasts better than the plain base rate on
+    held-out, later rows."""
+    have = [r for r in rows if r.get("ex_30") is not None]
+    ev = {"rows": len(have), "validated": None}
+    if not have:
+        return {"proposal": None, "status": "insufficient", "evidence": ev}
+    n_eff = sum(evidence_weights(have, today))
+    ev["evidence"] = round(n_eff, 1)
+    sp = _split(have, 30, "ex_30")
+    if n_eff < 40.0 or not sp:
+        return {"proposal": None, "status": "insufficient", "evidence": ev}
+    train, test = sp
+    Xt, yt, wt = _meta_xy(train, today)
+    fit = fit_meta(Xt, yt, wt)
+    if fit is None:
+        return {"proposal": None, "status": "insufficient", "evidence": ev}
+    Xs, ys, _ws = _meta_xy(test, today)
+    flat = [1.0] * len(ys)
+    base = sum(a * b for a, b in zip(yt, wt)) / sum(wt)
+    b_new = _meta_brier(Xs, ys, flat, fit[0], fit[1])
+    b_old = _meta_brier(Xs, ys, flat, _logit(base), [0.0] * META_N)
+    if b_new is None or b_old is None:
+        return {"proposal": None, "status": "insufficient", "evidence": ev}
+    ev["oos_brier_model"], ev["oos_brier_base_rate"] = round(b_new, 4), round(b_old, 4)
+    ev["base_rate_pct"] = round(base * 100.0, 1)
+    ok = b_new <= b_old - 0.0005
+    ev["validated"] = bool(ok)
+    if not ok:
+        return {"proposal": {"active": False, "intercept": 0.0, "coef": [0.0] * META_N},
+                "status": "rejected", "evidence": ev}
+    Xa, ya, wa = _meta_xy(have, today)
+    full = fit_meta(Xa, ya, wa)
+    if full is None:
+        return {"proposal": None, "status": "insufficient", "evidence": ev}
+    try:
+        from analysis.decision_engine import META_FEATURES
+        ev["coef"] = {n: round(c, 3) for n, c in zip(META_FEATURES, full[1])}
+    except Exception:
+        pass
+    return {"proposal": {"active": True, "intercept": full[0], "coef": list(full[1])},
+            "status": "adopt", "evidence": ev}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Regime weights — a component mix per market regime
+# ─────────────────────────────────────────────────────────────────────────────
+
+def learn_regime_weights(rows, today, global_weights):
+    """For each market regime with enough of its own evidence, the component
+    mix that predicted best INSIDE that regime — kept only if it out-ranks the
+    all-weather mix on later rows from the same regime."""
+    ev, out = {}, {}
+    any_ev = False
+    for rg in REGIMES:
+        key = "ex_30"
+        have = [r for r in rows if r.get("regime") == rg and r.get(key) is not None
+                and isinstance(r.get("components"), dict)]
+        info = {"rows": len(have), "validated": None}
+        ev[rg] = info
+        if not have:
+            continue
+        ics, n_eff = _component_ics(have, key, today)
+        info["evidence"] = round(n_eff, 1)
+        info["ic"] = {c: (round(v[0], 3) if v[0] is not None else None) for c, v in ics.items()}
+        if n_eff < 20.0:
+            continue
+        sp = _split(have, 30, key)
+        if not sp:
+            continue
+        any_ev = True
+        train, test = sp
+        t_ics, _ = _component_ics(train, key, today)
+        cand = _weights_from_ic({c: t_ics[c][1] for c in COMPONENTS})
+        ys = [r[key] for r in test]
+        ic_new = spearman([_composite(r, cand) for r in test], ys)
+        ic_old = spearman([_composite(r, global_weights) for r in test], ys)
+        if ic_new is None or ic_old is None:
+            continue
+        info["oos_ic_regime"], info["oos_ic_all_weather"] = round(ic_new, 3), round(ic_old, 3)
+        ok = ic_new >= ic_old + 0.01
+        info["validated"] = bool(ok)
+        if ok:
+            out[rg] = _weights_from_ic({c: ics[c][1] for c in COMPONENTS})
+    return {"proposal": out, "status": ("adopt" if out else "hold") if any_ev else "insufficient",
+            "evidence": ev}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Champion / challenger — a proposed weight set proves itself in shadow first
+# ─────────────────────────────────────────────────────────────────────────────
+
+def judge_challenger(ch, champion, rows, today):
+    """Compare a shadow challenger weight set with the live (champion) set on
+    rows dated AFTER the challenger was proposed.
+
+    Returns (verdict, evidence): verdict is "promote", "drop" or "wait"."""
+    since = ch.get("since") if isinstance(ch, dict) else None
+    w = ch.get("weights") if isinstance(ch, dict) else None
+    if not since or not isinstance(w, dict):
+        return "drop", {}
+    age = _age_days(since, today)
+    ev = {"since": since, "age_days": int(age)}
+    best = None
+    for h in (30, 7):
+        key = "ex_%d" % h
+        post = [r for r in rows if r["date"] > since and r.get(key) is not None
+                and not r.get("replay")]
+        if len(post) < 12:
+            continue
+        n_eff = sum(evidence_weights(post, today))
+        if n_eff < 6.0:
+            continue
+        ys = [r[key] for r in post]
+        ic_c = spearman([_composite(r, w) for r in post], ys)
+        ic_l = spearman([_composite(r, champion) for r in post], ys)
+        if ic_c is None or ic_l is None:
+            continue
+        best = (h, ic_c, ic_l, n_eff, len(post))
+        break
+    if best is None:
+        return ("drop" if age > CHALLENGER_MAX_DAYS else "wait"), ev
+    h, ic_c, ic_l, n_eff, n = best
+    ev.update({"horizon": h, "rows": n, "evidence": round(n_eff, 1),
+               "ic_challenger": round(ic_c, 3), "ic_champion": round(ic_l, 3)})
+    if age < CHALLENGER_MIN_DAYS:
+        return "wait", ev
+    if ic_c > ic_l:
+        return "promote", ev
+    if ic_c == ic_l and age <= CHALLENGER_MAX_DAYS:
+        return "wait", ev                     # a tie proves nothing yet
+    return "drop", ev
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Rollback — adopted weights / calibration re-tested on rows after adoption
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -876,14 +1374,80 @@ def check_rollback(active, rows, today):
 # One learning cycle (pure: rows in → new parameters + what changed)
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _challenger_gate(new, meta, res, rows, today, changes, report):
+    """Champion / challenger bookkeeping for the component weights. Returns
+    True when ordinary weight learning may proceed this cycle (a challenger
+    has proven itself recently), False while one is still proving or was just
+    dropped. Mutates meta, changes and report."""
+    ch = meta.get("challenger") if isinstance(meta.get("challenger"), dict) else None
+    rep = {"status": "insufficient", "evidence": {}}
+    report["challenger"] = rep
+    until = meta.get("challenger_cooldown_until")
+    if ch and ch.get("promoted"):
+        if _age_days(ch["promoted"], today) <= 45:
+            rep.update(status="adopt", evidence={"promoted": ch["promoted"], "since": ch.get("since")})
+            return True
+        meta.pop("challenger", None)          # the licence lapsed: prove again
+        ch = None
+    if res["status"] == "rejected":
+        if ch:
+            meta.pop("challenger", None)
+        rep["status"] = "rejected"
+        return True                           # lets the ease-back-to-baseline run
+    if ch:
+        verdict, ev = judge_challenger(ch, new["weights"], rows, today)
+        rep["evidence"] = ev
+        if verdict == "promote":
+            ch["promoted"] = today
+            meta["challenger"] = ch
+            rep["status"] = "adopt"
+            changes.append(
+                "Challenger weights promoted: on calls made after they were proposed they ranked "
+                "stocks better than the live weights (%.3f vs %.3f)." % (
+                    ev.get("ic_challenger", 0.0), ev.get("ic_champion", 0.0)))
+            return True
+        if verdict == "drop":
+            meta.pop("challenger", None)
+            meta["challenger_cooldown_until"] = (
+                datetime.strptime(today, "%Y-%m-%d") + timedelta(days=14)).strftime("%Y-%m-%d")
+            rep["status"] = "rejected"
+            changes.append("Challenger weights dropped: they did not beat the live weights on "
+                           "later calls. The live weights stand.")
+            return False
+        rep["status"] = "proving"
+        report["weights"]["status"] = "proving"
+        return False
+    if res["status"] != "adopt" or not res.get("proposal"):
+        return False if res["status"] == "adopt" else True
+    if until and until > today:
+        rep["status"] = "cooldown"
+        report["weights"]["status"] = "cooldown"
+        return False
+    if max(abs(res["proposal"][c] - new["weights"][c]) for c in COMPONENTS) < 0.01:
+        return True                           # nothing material to prove
+    meta["challenger"] = {"weights": {c: round(res["proposal"][c], 4) for c in COMPONENTS},
+                          "since": today}
+    rep.update(status="proving", evidence={"since": today, "age_days": 0})
+    report["weights"]["status"] = "proving"
+    changes.append("New component weights proposed and placed in shadow: they are adopted only "
+                   "if they match or beat the live weights on calls made from today on.")
+    return False
+
+
 def _step(cur, target):
     new = cur + STEP * (target - cur)
     return target if abs(target - new) < 1e-3 else new
 
 
 def run_learners(active, verdict_rows, stb_rows, news_rows, market_rows,
-                 bench=None, today=None):
-    """Returns (new_params, changes[], report{}). Never raises on bad rows."""
+                 bench=None, today=None, replay_rows=None, exit_grid=None,
+                 prove_forward=False):
+    """Returns (new_params, changes[], report{}). Never raises on bad rows.
+
+    replay_rows: point-in-time replayed reads (predictions.replay.load_rows).
+    exit_grid:   replayed stop/target outcomes (predictions.replay.exit_grid).
+    prove_forward: a new weight set must first win in shadow on later calls
+                 (champion / challenger) before any of it is adopted."""
     today = today or datetime.utcnow().strftime("%Y-%m-%d")
     cur = sanitize(active)
     new = json.loads(json.dumps(cur))
@@ -903,6 +1467,27 @@ def run_learners(active, verdict_rows, stb_rows, news_rows, market_rows,
     nr = add_excess([dict(r) for r in news_rows if isinstance(r, dict) and r.get("date")],
                     (1, 3, 7), bench)
     mr = [dict(r) for r in market_rows if isinstance(r, dict) and r.get("date")]
+    for r in vr:
+        r.pop("replay", None)                 # a ledger row is never a replay
+        if not isinstance(r.get("signals"), dict):
+            r["signals"] = None
+    # Replayed reads: price-based evidence only, never mixed into the learners
+    # that judge the live verdict rules (threshold, guards, memory, promotion).
+    rr = []
+    for r in replay_rows or []:
+        if not (isinstance(r, dict) and r.get("date") and r.get("ticker")
+                and isinstance(r.get("components"), dict)):
+            continue
+        q = dict(r)
+        q["replay"] = True
+        q["ticker"] = str(q["ticker"]).upper()
+        q["intent"] = None
+        q["p_raw_30"] = _num(q.get("prob_up_30_raw"))
+        q["p_raw_7"] = _num(q.get("prob_up_7_raw"))
+        for h in (7, 30):
+            q["ex_%d" % h] = _num(q.get("ex_%d" % h))
+        rr.append(q)
+    va = vr + rr
 
     def cooling(name):
         until = meta.get(name + "_cooldown_until")
@@ -912,6 +1497,10 @@ def run_learners(active, verdict_rows, stb_rows, news_rows, market_rows,
     for name in check_rollback(cur, vr, today):
         if name == "weights":
             new["weights"] = dict(PRIOR["weights"])
+            # Whatever licensed those weights is void, and the per-regime
+            # sets built on the same evidence go with them.
+            new["regime_weights"] = {}
+            meta.pop("challenger", None)
         else:
             new["calibration"] = json.loads(json.dumps(PRIOR["calibration"]))
         meta[name + "_cooldown_until"] = (
@@ -921,10 +1510,17 @@ def run_learners(active, verdict_rows, stb_rows, news_rows, market_rows,
                        "calls made after adoption. Re-learning paused 30 days." % name.capitalize())
 
     # 1. Component weights
-    res = learn_weights(vr, today)
+    res = learn_weights(va, today)
     report["weights"] = {"status": res["status"], "evidence": res["evidence"]}
+    licensed = True
+    if prove_forward and not cooling("weights"):
+        # Judged on LIVE calls only: a replayed read holds news, macro and
+        # fundamentals at neutral, so it cannot tell two weight sets apart.
+        licensed = _challenger_gate(new, meta, res, vr, today, changes, report)
     if cooling("weights"):
         report["weights"]["status"] = "cooldown"
+    elif not licensed:
+        pass                                   # proving in shadow, or just dropped
     elif res["status"] == "adopt":
         before = dict(new["weights"])
         new["weights"] = _norm_weights({c: _step(before[c], res["proposal"][c]) for c in COMPONENTS})
@@ -940,7 +1536,7 @@ def run_learners(active, verdict_rows, stb_rows, news_rows, market_rows,
                        "failed its out-of-sample test.")
 
     # 2. Probability calibration
-    res = learn_calibration(vr, today)
+    res = learn_calibration(va, today)
     report["calibration"] = {"status": res["status"], "evidence": res["evidence"]}
     if cooling("calibration"):
         report["calibration"]["status"] = "cooldown"
@@ -1069,8 +1665,74 @@ def run_learners(active, verdict_rows, stb_rows, news_rows, market_rows,
             changes.append("Pick ranking tilt updated: " + (", ".join(
                 "%s %+.1f" % (f, v) for f, v in merged.items()) or "neutral"))
 
+    # 10. Signal trust — each entry-timing signal on its own record
+    res = learn_signal_trust(va, today)
+    report["signal_trust"] = {"status": res["status"], "evidence": res["evidence"]}
+    if res["status"] in ("adopt", "hold", "rejected"):
+        tgt = res["proposal"] or {}
+        merged = {}
+        for n in set(tgt) | set(new["signal_trust"]):
+            v = _step(new["signal_trust"].get(n, 1.0), tgt.get(n, 1.0))
+            if abs(v - 1.0) >= 0.01:
+                merged[n] = round(_clamp(v, *SIGNAL_TRUST), 4)
+        if _canon(merged) != _canon(new["signal_trust"]):
+            new["signal_trust"] = merged
+            changes.append("Entry-signal trust updated: " + (", ".join(
+                "%s ×%.2f" % (n, v) for n, v in sorted(
+                    merged.items(), key=lambda kv: -abs(kv[1] - 1.0))[:5])
+                or "back to the hand-set weights"))
+
+    # 11. Exits — stop / target distances
+    res = learn_exits(exit_grid, new["exits"])
+    report["exits"] = {"status": res["status"], "evidence": res["evidence"]}
+    if res["status"] in ("adopt", "hold") and res["proposal"]:
+        for bk, tgt in res["proposal"].items():
+            before = dict(new["exits"][bk])
+            a, b = _step(before["a"], tgt["a"]), _step(before["b"], tgt["b"])
+            if abs(a - before["a"]) >= 0.05 or abs(b - before["b"]) >= 0.05:
+                new["exits"][bk] = {"a": a, "b": b}
+                changes.append(
+                    "Stop / target for %s-volatility picks re-tuned: stop %.1f→%.1f× and target "
+                    "%.1f→%.1f× daily volatility." % (bk, before["a"], a, before["b"], b))
+
+    # 12. Confidence model
+    res = learn_meta(va, today)
+    report["meta"] = {"status": res["status"], "evidence": res["evidence"]}
+    if res["status"] in ("adopt", "rejected") and res["proposal"]:
+        cur_m, tgt = new["meta_model"], res["proposal"]
+        coef = [_step(c, t) for c, t in zip(cur_m["coef"], tgt["coef"])]
+        active = any(abs(c) >= 0.01 for c in coef)
+        nxt = {"active": active,
+               "intercept": (tgt["intercept"] if tgt.get("active") else cur_m["intercept"]) if active else 0.0,
+               "coef": coef if active else [0.0] * META_N}
+        if _canon(sanitize({"meta_model": nxt})["meta_model"]) != _canon(cur_m):
+            was = cur_m["active"]
+            new["meta_model"] = nxt
+            changes.append(
+                "Confidence model %s." % (
+                    "updated" if (was and active) else
+                    "switched on: conviction now reflects how often similar calls were right"
+                    if active else "switched off: it stopped beating the plain base rate"))
+
+    # 13. Regime weights
+    res = learn_regime_weights(va, today, new["weights"])
+    report["regime_weights"] = {"status": res["status"], "evidence": res["evidence"]}
+    if res["status"] in ("adopt", "hold"):
+        before = new["regime_weights"]
+        after = {}
+        for rg, tgt in (res["proposal"] or {}).items():
+            start = before.get(rg) or new["weights"]
+            after[rg] = _norm_weights({c: _step(start[c], tgt[c]) for c in COMPONENTS})
+        for rg in sorted(set(after) - set(before)):
+            changes.append("%s market: its own component weights adopted." % rg.replace("_", "-").title())
+        for rg in sorted(set(before) - set(after)):
+            changes.append("%s market: back on the all-weather weights." % rg.replace("_", "-").title())
+        new["regime_weights"] = after
+
     new = sanitize(new)
     report["rows"] = {
+        "replayed_reads": len(rr),
+        "verdicts_with_signals": sum(1 for r in vr if r.get("signals")),
         "verdicts": len(vr),
         "verdicts_scored_7d": sum(1 for r in vr if r.get("outcome_7") is not None),
         "verdicts_scored_30d": sum(1 for r in vr if r.get("outcome_30") is not None),
@@ -1151,7 +1813,7 @@ def _read_ledgers():
             cols = [d[0] for d in cur.description]
             for row in cur.fetchall():
                 rec = dict(zip(cols, row))
-                for jcol in ("components", "sources"):
+                for jcol in ("components", "sources", "signals"):
                     if jcol in rec:
                         try:
                             rec[jcol] = json.loads(rec[jcol] or "{}")
@@ -1189,9 +1851,18 @@ def run_cycle(benchmark_series=None, today=None):
                 pass
         rows = _read_ledgers()
         active, version = _load_active()
+        replay_rows, grid = [], None
+        try:
+            from predictions import replay as _rp
+            since = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=1100)).strftime("%Y-%m-%d")
+            replay_rows = _rp.load_rows(since=since)
+            grid = _rp.exit_grid()
+        except Exception:
+            replay_rows, grid = [], None
         new, changes, report = run_learners(
             active, rows["verdict"], rows["stb"], rows["news"], rows["market"],
-            bench=bench, today=today)
+            bench=bench, today=today, replay_rows=replay_rows, exit_grid=grid,
+            prove_forward=True)
         conn = _conn()
         with conn:
             if _canon(new) != _canon(active):
@@ -1200,9 +1871,18 @@ def run_cycle(benchmark_series=None, today=None):
                     (summary["ran_at"], json.dumps(new), json.dumps(changes)))
                 version = int(cur.lastrowid)
                 conn.execute("DELETE FROM learning_state WHERE version <= ?", (version - 300,))
-            elif new.get("meta") != active.get("meta") and version:
-                conn.execute("UPDATE learning_state SET params = ? WHERE version = ?",
-                             (json.dumps(new), version))
+            elif new.get("meta") != active.get("meta"):
+                if version:
+                    conn.execute("UPDATE learning_state SET params = ? WHERE version = ?",
+                                 (json.dumps(new), version))
+                else:
+                    # Bookkeeping only (e.g. a challenger now in shadow) while
+                    # every parameter is still the baseline: it must be stored
+                    # or the challenger would be forgotten each cycle.
+                    cur = conn.execute(
+                        "INSERT INTO learning_state (created_at, params, changes) VALUES (?, ?, ?)",
+                        (summary["ran_at"], json.dumps(new), json.dumps(changes)))
+                    version = int(cur.lastrowid)
             conn.execute("INSERT OR REPLACE INTO learning_meta (key, value) VALUES ('last_cycle', ?)",
                          (json.dumps({"ran_at": summary["ran_at"], "report": report,
                                       "changes": changes, "version": version}),))
@@ -1227,6 +1907,7 @@ _STATUS_TEXT = {
     "insufficient": "Collecting evidence",
     "rejected": "Learned version failed its out-of-sample test — baseline kept",
     "cooldown": "Rolled back — re-learning paused",
+    "proving": "Proposed set running in shadow — adopted only if it wins on later calls",
 }
 
 
@@ -1257,7 +1938,17 @@ def state_report():
                    "status_text": _STATUS_TEXT.get((rep.get(name) or {}).get("status", "insufficient")),
                    "evidence": (rep.get(name) or {}).get("evidence")}
             for name in ("weights", "calibration", "threshold", "timing_promotion",
-                         "ticker_memory", "guards", "news", "market", "stb")}
+                         "ticker_memory", "guards", "news", "market", "stb",
+                         "signal_trust", "exits", "meta", "regime_weights", "challenger")}
+        ch = (params.get("meta") or {}).get("challenger")
+        out["challenger"] = ({"since": ch.get("since"), "promoted": ch.get("promoted"),
+                              "weights": ch.get("weights")} if isinstance(ch, dict) else None)
+        out["baseline"]["exits"] = PRIOR["exits"]
+        try:
+            from predictions import replay as _rp
+            out["replay"] = _rp.status()
+        except Exception:
+            out["replay"] = None
         out["history"] = [{"version": v, "at": at, "changes": json.loads(ch or "[]")}
                           for v, at, ch in hist]
     except Exception as e:

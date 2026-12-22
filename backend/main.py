@@ -5000,8 +5000,14 @@ def _analyze_cached_report(ticker: str, period: str = None):
 
 
 def _analyze_store(ticker: str, period: str, report: dict, auto: bool = False,
-                   record: bool = True):
-    """Cache a fresh report and, for the canonical record, write the ledger."""
+                   record: bool = True, source: str = None, persist: bool = True):
+    """Cache a fresh report and, for the canonical record, write the ledger.
+
+    source: where the verdict came from ("user" page view, "stb" list fill,
+    "shadow" unattended broad-universe pass). persist=False keeps the day's
+    record in memory only (a later page view the same day shows the same
+    verdict the ledger holds) without adding the full report to the database
+    that is backed up."""
     import time as _t_as
     healthy = _analyze_healthy(report, period)
     canonical = (period == _ANALYZE_CANONICAL_PERIOD)
@@ -5016,7 +5022,9 @@ def _analyze_store(ticker: str, period: str, report: dict, auto: bool = False,
                 wrote = bool(record_verdict(
                     ticker, report.get("decision"),
                     forecast=report.get("forecast"),
-                    price=(report.get("latest") or {}).get("price")))
+                    price=(report.get("latest") or {}).get("price"),
+                    timing=report.get("timing"), signal=report.get("signal"),
+                    source=source or ("stb" if auto else "user")))
                 # The news and market reads the verdict was built on — scored
                 # later so the learner can measure what actually predicted.
                 try:
@@ -5046,7 +5054,7 @@ def _analyze_store(ticker: str, period: str, report: dict, auto: bool = False,
             "src": "memory"}
     except Exception:
         pass
-    if healthy:
+    if healthy and persist:
         _analyze_persist(ticker, period, report)
     if wrote:
         try:
@@ -5075,7 +5083,8 @@ def _analyze_adopt_canonical(report: dict, canon: dict) -> dict:
 
 
 def _analyze_compute(ticker: str, period: str = None, force: bool = False,
-                     auto: bool = False, record: bool = True) -> dict:
+                     auto: bool = False, record: bool = True,
+                     source: str = None, persist: bool = True) -> dict:
     """Today's report for (ticker, period): cached, else computed ONCE under a
     per-ticker lock so concurrent callers (page loads, the STB fill worker)
     share one computation and one answer. Returns {"error": ...} on failure."""
@@ -5100,7 +5109,8 @@ def _analyze_compute(ticker: str, period: str = None, force: bool = False,
         report["_computed_at"] = _t_cp.time()
         if canon is not None:
             report = _analyze_adopt_canonical(report, canon)
-        _analyze_store(ticker, period, report, auto=auto, record=record)
+        _analyze_store(ticker, period, report, auto=auto, record=record,
+                       source=source, persist=persist)
         return _analyze_gate_earnings(ticker, period, report)
     finally:
         if got:
@@ -5707,7 +5717,11 @@ def system_health(request: Request):
             from predictions.self_learning import state_report as _sr_h
             _ls = _sr_h()
             out["learning"] = {k: _ls.get(k) for k in (
-                "enabled", "version", "at_baseline", "last_cycle_at", "rows")}
+                "enabled", "version", "at_baseline", "last_cycle_at", "rows", "replay")}
+            out["learning"]["shadow"] = {k: _shadow_state.get(k) for k in (
+                "running", "last_run", "recorded", "skipped", "failed", "last_error")}
+            out["learning"]["replay_build"] = {k: _replay_state.get(k) for k in (
+                "running", "last_run", "built", "failed", "restored", "last_error")}
         except Exception:
             out["learning"] = {"enabled": None}
     except Exception:
@@ -6238,6 +6252,237 @@ except Exception:
     pass
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Evidence workers — more for the learner to learn from
+# ─────────────────────────────────────────────────────────────────────────────
+# SHADOW PASS: after the US close on weekdays, the full Analyze pipeline is run
+# on a broad list of liquid names nobody asked about, and each verdict is
+# written to the ledger (source "shadow"). The page-view ledger grows by a
+# handful of rows a day; this adds about a hundred, with the real news and
+# macro reads replay cannot reconstruct. The reports are held in memory as the
+# day's record (so a later page view shows the verdict the ledger holds) but
+# are not written to the database, so the pass adds no load to its backup.
+#
+# REPLAY BUILD: years of point-in-time replayed reads and stop/target paths
+# (predictions.replay), refreshed weekly, one stock at a time.
+#
+# Both are paced, stop on repeated upstream failures, and can be switched off
+# with SHADOW_ENABLED=0 / REPLAY_ENABLED=0.
+_SHADOW_ENABLED = os.environ.get("SHADOW_ENABLED", "1") != "0"
+_REPLAY_ENABLED = os.environ.get("REPLAY_ENABLED", "1") != "0"
+_SHADOW_SPACING = 8.0
+_REPLAY_SPACING = 15.0
+_shadow_state = {"running": False, "last_day": None, "last_run": None, "recorded": 0,
+                 "skipped": 0, "failed": 0, "last_error": ""}
+_replay_state = {"running": False, "last_run": None, "built": 0, "failed": 0,
+                 "restored": None, "last_error": ""}
+
+
+def _evidence_universe():
+    """Replay universe plus whatever Symbols to Buy currently lists."""
+    try:
+        from predictions.replay import UNIVERSE as _u
+        names = [str(t).upper() for t in _u]
+    except Exception:
+        names = []
+    try:
+        from analysis.quant_engine import _quant_cache as _fpc
+        data = ((_fpc or {}).get("fundamental_picks") or {}).get("data") or {}
+        for p in (data.get("long_picks") or [])[:40]:
+            t = str(p.get("ticker") or p.get("symbol") or "").upper()
+            if t and t not in names:
+                names.append(t)
+    except Exception:
+        pass
+    return names
+
+
+def _ledgered_today():
+    try:
+        from predictions.verdict_ledger import _conn as _vl_conn
+        conn = _vl_conn()
+        try:
+            return {r[0] for r in conn.execute(
+                "SELECT ticker FROM verdict_ledger WHERE date = ?", (_analyze_day(),))}
+        finally:
+            conn.close()
+    except Exception:
+        return set()
+
+
+def _shadow_pass(limit: int = 200) -> dict:
+    """One unattended pass over the evidence universe. Never raises."""
+    import time as _t_sp
+    if _shadow_state["running"]:
+        return dict(_shadow_state)
+    _shadow_state.update(running=True, recorded=0, skipped=0, failed=0, last_error="")
+    consec = 0
+    try:
+        day0 = _analyze_day()
+        done = _ledgered_today()
+        for t in _evidence_universe()[:limit]:
+            # Never run into the next UTC day: a verdict written after midnight
+            # would be dated tomorrow on today's close.
+            _now_sp = datetime.utcnow()
+            if _analyze_day() != day0 or (_now_sp.hour == 23 and _now_sp.minute >= 50):
+                _shadow_state["last_error"] = "stopped: end of day"
+                break
+            if t in done:
+                _shadow_state["skipped"] += 1
+                continue
+            try:
+                # A record a page or the STB fill already made today is the
+                # day's verdict and is already in the ledger.
+                if _analyze_cached_report(t) is not None:
+                    _shadow_state["skipped"] += 1
+                    continue
+                # The same single path every Analyze view takes (same lock,
+                # same checks), marked as a shadow verdict.
+                rep = _analyze_compute(t, _ANALYZE_CANONICAL_PERIOD, auto=True,
+                                       source="shadow", persist=False)
+                ok = isinstance(rep, dict) and "error" not in rep and bool(rep.get("_pinned"))
+                if ok:
+                    _shadow_state["recorded"] += 1
+                    consec = 0
+                else:
+                    _shadow_state["failed"] += 1
+                    consec += 1
+                    _shadow_state["last_error"] = str((rep or {}).get("error", "unhealthy report"))[:160] \
+                        if isinstance(rep, dict) else "no report"
+            except Exception as _spe:
+                _shadow_state["failed"] += 1
+                consec += 1
+                _shadow_state["last_error"] = f"{type(_spe).__name__}: {str(_spe)[:120]}"
+            if consec >= 6:
+                # The provider is failing — stop rather than keep asking.
+                _shadow_state["last_error"] = "stopped: 6 consecutive failures"
+                break
+            _t_sp.sleep(_SHADOW_SPACING)
+    finally:
+        _shadow_state["running"] = False
+        _shadow_state["last_run"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    return dict(_shadow_state)
+
+
+def _us_holiday_today() -> bool:
+    """True on an NYSE full-close holiday (US Eastern date). On any doubt it
+    answers True, so the unattended pass never grades a day with no session."""
+    try:
+        import pytz
+        from predictions.paper_trader import is_us_market_holiday
+        return bool(is_us_market_holiday(dt.now(pytz.timezone("US/Eastern"))))
+    except Exception:
+        return True
+
+
+def _shadow_loop():
+    """Weekdays, once after the US close (21:30-23:50 UTC), when prices are
+    final and a later page view the same day reads the same closing data."""
+    import time as _t_sl
+    _t_sl.sleep(600)
+    while True:
+        try:
+            now = datetime.utcnow()
+            day = now.strftime("%Y-%m-%d")
+            mins = now.hour * 60 + now.minute
+            if (_SHADOW_ENABLED and now.weekday() < 5 and 21 * 60 + 30 <= mins < 23 * 60 + 30
+                    and _shadow_state["last_day"] != day and not _us_holiday_today()):
+                _shadow_state["last_day"] = day
+                res = _shadow_pass()
+                logger.info(f"shadow pass: recorded={res.get('recorded')} "
+                            f"skipped={res.get('skipped')} failed={res.get('failed')}")
+        except Exception as _sle:
+            logger.debug(f"shadow loop non-fatal: {_sle}")
+        _t_sl.sleep(600)
+
+
+def _replay_build(max_tickers: int = 200) -> dict:
+    """Replay every stock whose replay is missing or more than a week old."""
+    import time as _t_rb
+    if _replay_state["running"]:
+        return dict(_replay_state)
+    _replay_state.update(running=True, built=0, failed=0, last_error="")
+    try:
+        from predictions import replay as _rp
+        from analysis.market_data import get_historical_data as _ghd
+        _now_rb = _t_rb.time()
+        _skip = _replay_state.setdefault("retry_after", {})
+        todo = [t for t in _rp.stale_tickers(_evidence_universe())
+                if _skip.get(t, 0) <= _now_rb][:max_tickers]
+        if not todo:
+            return dict(_replay_state)
+        bench = _ghd("SPY", "5y") or []
+        if len(bench) < 700:
+            _replay_state["last_error"] = "index history unavailable"
+            return dict(_replay_state)
+        consec = 0
+        for t in todo:
+            try:
+                bars = _ghd(t, "5y") or []
+                res = _rp.replay_ticker(t, bars, bench) if len(bars) >= 300 else \
+                    {"rows": [], "error": "history unavailable"}
+                if _rp.store_ticker(t, res):
+                    _replay_state["built"] += 1
+                    consec = 0
+                else:
+                    _replay_state["failed"] += 1
+                    _replay_state["last_error"] = f"{t}: {res.get('error')}"
+                    if len(bars) >= 300:
+                        # History arrived but cannot be replayed (too short,
+                        # a corrupt bar): not an outage, and not worth another
+                        # five-year download until next week.
+                        _skip[t] = _now_rb + 7 * 86400
+                    else:
+                        _skip[t] = _now_rb + 86400
+                        consec += 1
+            except Exception as _rbe:
+                _replay_state["failed"] += 1
+                consec += 1
+                _replay_state["last_error"] = f"{t}: {type(_rbe).__name__}: {str(_rbe)[:100]}"
+            if consec >= 8:
+                _replay_state["last_error"] = "stopped: 8 consecutive failures"
+                break
+            _t_rb.sleep(_REPLAY_SPACING)
+        if _replay_state["built"]:
+            try:
+                _rp.backup_to_s3()
+            except Exception:
+                pass
+    except Exception as _re:
+        _replay_state["last_error"] = f"{type(_re).__name__}: {str(_re)[:120]}"
+    finally:
+        _replay_state["running"] = False
+        _replay_state["last_run"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    return dict(_replay_state)
+
+
+def _replay_loop():
+    import time as _t_rl
+    _t_rl.sleep(480)
+    try:
+        from predictions import replay as _rp_l
+        _replay_state["restored"] = bool(_rp_l.restore_from_s3())
+    except Exception:
+        _replay_state["restored"] = False
+    while True:
+        try:
+            if _REPLAY_ENABLED:
+                res = _replay_build()
+                if res.get("built"):
+                    logger.info(f"replay build: {res.get('built')} stocks replayed")
+                    _run_learning_cycle()
+        except Exception as _rle:
+            logger.debug(f"replay loop non-fatal: {_rle}")
+        _t_rl.sleep(6 * 3600)
+
+
+try:
+    threading.Thread(target=_shadow_loop, daemon=True, name="shadow-verdicts").start()
+    threading.Thread(target=_replay_loop, daemon=True, name="replay-build").start()
+except Exception:
+    pass
+
+
 @app.get("/api/learning-state")
 def learning_state(request: Request):
     """What the self-learning layer has learned, from what evidence, and every
@@ -6248,6 +6493,9 @@ def learning_state(request: Request):
         from fastapi.encoders import jsonable_encoder
         out = state_report()
         out["cycle_running"] = bool(_learning_state["running"])
+        out["shadow"] = dict(_shadow_state, enabled=_SHADOW_ENABLED)
+        out["replay_build"] = dict({k: v for k, v in _replay_state.items() if k != "retry_after"},
+                                   enabled=_REPLAY_ENABLED)
         return JSONResponse(content=jsonable_encoder(out))
     except Exception as _e:
         return {"ok": False, "error": str(_e)[:200]}
@@ -8938,6 +9186,55 @@ _stb_ledgered = set()          # (ticker, day) already written to the pick ledge
 _STB_FILL_SPACING = 4.0        # seconds between tickers, on top of the throttle
 
 
+def _stb_exit_params():
+    """Self-learned stop/target multipliers, or None (= hand-set baseline)."""
+    try:
+        return (_learned_params_safe() or {}).get("exits")
+    except Exception:
+        return None
+
+
+def _stb_levels(price, vol60, mom12, exit_params=None):
+    from analysis.exit_levels import compute_levels
+    return compute_levels(price, vol60, mom12, exit_params)
+
+
+def _levels_valid(entry, stop, target) -> bool:
+    try:
+        from analysis.exit_levels import levels_valid
+        return bool(levels_valid(entry, stop, target))
+    except Exception:
+        return False
+
+
+def _stb_levels_view(lv):
+    """The part of a levels dict the page shows."""
+    if not isinstance(lv, dict):
+        return None
+    return {k: lv.get(k) for k in ("annual_vol_pct", "vol_source", "daily_vol_pct", "bucket",
+                                   "stop_mult", "target_mult", "stop_pct", "target_pct",
+                                   "capped", "basis")}
+
+
+def _stb_set_levels(fp: dict, entry: float, exit_params=None) -> bool:
+    """Rebuild a served pick's stop, target and every field derived from them
+    from `entry`. The two levels are always written together. False (nothing
+    changed) when levels cannot be built."""
+    try:
+        lv = _stb_levels(entry, fp.get("volatility_60d_pct"), fp.get("momentum_pct"), exit_params)
+        if not lv:
+            return False
+        fp["stop_loss"] = round(float(entry) - lv["stop_dist"], 2)
+        fp["target_price"] = round(float(entry) + lv["target_dist"], 2)
+        fp["stop_distance_pct"] = round(lv["stop_dist"] / float(entry) * 100, 1)
+        fp["target_distance_pct"] = round(lv["target_dist"] / float(entry) * 100, 1)
+        fp["reward_risk_ratio"] = round(lv["target_dist"] / lv["stop_dist"], 2)
+        fp["levels"] = _stb_levels_view(lv)
+        return True
+    except Exception:
+        return False
+
+
 def _stb_fill_status() -> dict:
     import time as _t_fs
     return {"queued": len(_stb_fill["queue"]), "running": bool(_stb_fill["running"]),
@@ -9182,41 +9479,24 @@ def api_symbols_to_buy(request: Request, force_refresh: bool = False):
         data = cache_entry["data"]
         raw_longs = list(data.get("long_picks") or [])
 
-        # Format each pick with long-term stops/targets
-        # Stop: 8-12% (room to breathe over weeks), Target: 20-40% (let winners run)
+        # Format each pick with its stop and target. Both are set in multiples
+        # of the stock's own volatility by analysis.exit_levels (one function
+        # for every code path); the multiples are re-tuned by the self-learning
+        # "exits" learner. Returns the full levels dict, or None.
+        _exit_params = _stb_exit_params()
+
         def _lt_levels(p):
             try:
-                px = float(p.get("price", 0) or 0)
-                if px <= 0:
-                    return None, None
-                # Estimate daily vol from momentum: higher momentum = higher vol
-                mom = abs(float(p.get("momentum_12m_pct", 25.0) or 25.0))
-                annual_vol_est = max(20.0, min(60.0, mom * 0.6 + 15.0))  # rough estimate
-                d_vol = annual_vol_est / _math_stb.sqrt(252) * px / 100.0
-                # Stop: 4-week ATR equivalent, hard-clamped 8-12% — never tighter, never wider
-                stop_dist = max(px * 0.08, min(px * 0.12, d_vol * 15.0))
-                # Absolute safety: stop_dist must be positive and within 5-15% of price
-                stop_dist = max(px * 0.05, min(px * 0.15, stop_dist))
-                # Target: 20-40% for multi-week fundamental holds (3:1 minimum R:R)
-                tgt_dist = max(stop_dist * 3.0, min(px * 0.40, stop_dist * 4.0))
-                # Absolute safety: target_dist must be at least 2x stop and at most 60%
-                tgt_dist = max(stop_dist * 2.0, min(px * 0.60, tgt_dist))
-                # Final sanity: both must be positive numbers
-                if stop_dist <= 0 or tgt_dist <= 0:
-                    return px * 0.10, px * 0.30  # fallback: 10% stop, 30% target
-                return round(stop_dist, 2), round(tgt_dist, 2)
+                return _stb_levels(p.get("price"), p.get("volatility_60d_pct"),
+                                   p.get("momentum_12m_pct"), _exit_params)
             except Exception:
-                try:
-                    px = float(p.get("price", 0) or 0)
-                    if px > 0:
-                        return round(px * 0.10, 2), round(px * 0.30, 2)  # safe fallback
-                except Exception:
-                    pass
-                return None, None
+                return None
 
         def _format_fund(p, rank: int) -> dict:
             px = float(p.get("price", 0) or 0)
-            stop_dist, tgt_dist = _lt_levels(p)
+            _lv = _lt_levels(p) if px > 0 else None
+            stop_dist = _lv["stop_dist"] if _lv else None
+            tgt_dist = _lv["target_dist"] if _lv else None
             has_s = stop_dist is not None and px > 0
             has_t = tgt_dist is not None and px > 0
             stop = round(px - stop_dist, 2) if has_s else None
@@ -9234,6 +9514,7 @@ def api_symbols_to_buy(request: Request, force_refresh: bool = False):
                 "stop_distance_pct": round((stop_dist / px) * 100, 1) if has_s else None,
                 "target_distance_pct": round((tgt_dist / px) * 100, 1) if has_t else None,
                 "reward_risk_ratio": rr,
+                "levels": _stb_levels_view(_lv),
                 "confidence": p.get("confidence"),
                 "fundamental_score": p.get("fundamental_score"),
                 "composite_score": p.get("fundamental_score"),  # alias for frontend compat
@@ -9321,16 +9602,7 @@ def api_symbols_to_buy(request: Request, force_refresh: bool = False):
                             f"({_div*100:.1f}% corrected via multi_source)"
                         )
                         _fp["entry_price"] = round(_live_px, 2)
-                        _mom = abs(float(_fp.get("momentum_pct") or 25.0))
-                        _av = max(20.0, min(60.0, _mom * 0.6 + 15.0))
-                        _dv = _av / _math_lg.sqrt(252) * _live_px / 100.0
-                        _sd = max(_live_px * 0.08, min(_live_px * 0.12, _dv * 15.0))
-                        _td = max(_sd * 3.0, min(_live_px * 0.40, _sd * 4.0))
-                        _fp["stop_loss"] = round(_live_px - _sd, 2)
-                        _fp["target_price"] = round(_live_px + _td, 2)
-                        _fp["stop_distance_pct"] = round(_sd / _live_px * 100, 1)
-                        _fp["target_distance_pct"] = round(_td / _live_px * 100, 1)
-                        _fp["reward_risk_ratio"] = round(_td / _sd, 2)
+                        _stb_set_levels(_fp, _live_px, _exit_params)
                         _l9_fixed += 1
                 for _dp in _l9_drop:
                     try:
@@ -9371,60 +9643,28 @@ def api_symbols_to_buy(request: Request, force_refresh: bool = False):
             _sl_bad  = not _sl_ok  or float(_sl)  >= _ep   # stop at/above entry = wrong
             _tgt_bad = not _tgt_ok or float(_tgt) <= _ep   # target at/below entry = wrong
 
-            # Layer 12: stop distance bounds — 5% to 20% below entry
-            if _sl_ok and not _sl_bad:
-                _sl_pct = (_ep - float(_sl)) / _ep
-                if _sl_pct < 0.05 or _sl_pct > 0.20:
-                    _sl_bad = True  # too tight (<5%) or too wide (>20%)
-
-            # Layer 13: target distance bounds — 10% to 60% above entry
-            if _tgt_ok and not _tgt_bad:
-                _tgt_pct = (float(_tgt) - _ep) / _ep
-                if _tgt_pct < 0.10 or _tgt_pct > 0.60:
-                    _tgt_bad = True  # too close (<10%) or unrealistically far (>60%)
+            # Layers 12-13: both distances inside the limits the level engine
+            # enforces (stop 6-20% below, target 10-60% above, reward at least
+            # 1.25x the risk).
+            if not (_sl_bad or _tgt_bad) and not _levels_valid(_ep, _sl, _tgt):
+                _sl_bad = _tgt_bad = True
 
             if _sl_bad or _tgt_bad:
-                # Auto-fix: recalculate from entry price using conservative defaults
-                _mom = abs(float(_fp.get("momentum_pct") or 25.0))
-                _av  = max(20.0, min(60.0, _mom * 0.6 + 15.0))
-                _dv  = _av / _math_stb.sqrt(252) * _ep / 100.0
-                _sd  = max(_ep * 0.08, min(_ep * 0.12, _dv * 15.0))
-                _td  = max(_sd * 3.0,  min(_ep * 0.40, _sd * 4.0))
-                _new_sl  = round(_ep - _sd, 2)
-                _new_tgt = round(_ep + _td, 2)
-                logger.warning(
-                    f"STB LAYER10-13 AUTO-FIX {_sym}: "
-                    f"entry=${_ep:.2f} | "
-                    f"stop {'BAD' if _sl_bad else 'ok'} ${_sl}→${_new_sl} | "
-                    f"target {'BAD' if _tgt_bad else 'ok'} ${_tgt}→${_new_tgt}"
-                )
-                if _sl_bad:
-                    _fp["stop_loss"]        = _new_sl
-                    _fp["stop_distance_pct"] = round(_sd / _ep * 100, 1)
-                if _tgt_bad:
-                    _fp["target_price"]       = _new_tgt
-                    _fp["target_distance_pct"] = round(_td / _ep * 100, 1)
-                _fp["reward_risk_ratio"] = round(_td / _sd, 2)
-                _fixed_levels += 1
-
-            # Final R:R guard: must be ≥ 2.0 after any fixes
-            _final_sl  = float(_fp.get("stop_loss")    or 0)
-            _final_tgt = float(_fp.get("target_price") or 0)
-            if _final_sl > 0 and _final_tgt > _ep:
-                _rr = (_final_tgt - _ep) / (_ep - _final_sl)
-                if _rr < 2.0:
-                    # Stretch target to enforce minimum 2.5:1 R:R
-                    _corrected_tgt = round(_ep + (_ep - _final_sl) * 2.5, 2)
+                # Auto-fix: rebuild BOTH levels from the entry price. They are
+                # designed as a pair, so one is never replaced without the other.
+                if _stb_set_levels(_fp, _ep, _exit_params):
                     logger.warning(
-                        f"STB RR-FIX {_sym}: R:R={_rr:.2f} < 2.0 — "
-                        f"stretching target ${_final_tgt}→${_corrected_tgt}"
-                    )
-                    _fp["target_price"]       = _corrected_tgt
-                    _fp["target_distance_pct"] = round((_corrected_tgt - _ep) / _ep * 100, 1)
-                    _fp["reward_risk_ratio"]   = 2.5
+                        f"STB LAYER10-13 AUTO-FIX {_sym}: entry=${_ep:.2f} | "
+                        f"stop ${_sl}→${_fp.get('stop_loss')} | "
+                        f"target ${_tgt}→${_fp.get('target_price')}")
                     _fixed_levels += 1
                 else:
-                    _fp["reward_risk_ratio"] = round(_rr, 2)
+                    _dropped_levels += 1
+                    logger.warning(f"STB LAYER10-13 DROP {_sym}: levels could not be rebuilt")
+                    continue
+            else:
+                _fp["reward_risk_ratio"] = round(
+                    (float(_tgt) - _ep) / (_ep - float(_sl)), 2)
 
             _survivors.append(_fp)
 
@@ -9522,16 +9762,10 @@ def api_symbols_to_buy(request: Request, force_refresh: bool = False):
             _tg18  = float(_fp.get("target_price") or 0)
             _bad18 = _sl18 < 1.0 or _sl18 >= _ep18 or _tg18 <= _ep18 or _tg18 > 20000.0
             if _bad18:
-                _mom18 = abs(float(_fp.get("momentum_pct") or 25.0))
-                _av18  = max(20.0, min(60.0, _mom18 * 0.6 + 15.0))
-                _dv18  = _av18 / _math_stb.sqrt(252) * _ep18 / 100.0
-                _sd18  = max(_ep18 * 0.08, min(_ep18 * 0.12, _dv18 * 15.0))
-                _td18  = max(_sd18 * 3.0, min(_ep18 * 0.40, _sd18 * 4.0))
-                _fp["stop_loss"]           = round(_ep18 - _sd18, 2)
-                _fp["target_price"]        = round(_ep18 + _td18, 2)
-                _fp["stop_distance_pct"]   = round(_sd18 / _ep18 * 100, 1)
-                _fp["target_distance_pct"] = round(_td18 / _ep18 * 100, 1)
-                _fp["reward_risk_ratio"]   = round(_td18 / _sd18, 2)
+                if not _stb_set_levels(_fp, _ep18, _exit_params):
+                    for _k18 in ("stop_loss", "target_price", "stop_distance_pct",
+                                 "target_distance_pct", "reward_risk_ratio", "levels"):
+                        _fp[_k18] = None
                 _fixed18 += 1
                 logger.warning(
                     f"STB LAYER18 BOUNDS-FIX {_fp.get('ticker','?')}: "
@@ -9787,8 +10021,12 @@ def api_symbols_to_buy(request: Request, force_refresh: bool = False):
                         f"STB LAYER33 STOP-GAP {_fp.get('ticker','?')}: "
                         f"stop ${_sp33:.2f} too close/above entry ${_ep33:.2f} -- set to 5% below"
                     )
-                    _fp["stop_loss"] = round(_ep33 * 0.95, 2)
-                    _fp["stop_distance_pct"] = round(abs(_ep33 - _fp["stop_loss"]) / _ep33 * 100, 1)
+                    if not _stb_set_levels(_fp, _ep33, _exit_params):
+                        # Levels are a pair: if they cannot be rebuilt, show
+                        # neither rather than one without the other.
+                        for _k33 in ("stop_loss", "target_price", "stop_distance_pct",
+                                     "target_distance_pct", "reward_risk_ratio", "levels"):
+                            _fp[_k33] = None
             except Exception:
                 pass
 
@@ -9877,7 +10115,8 @@ def api_symbols_to_buy(request: Request, force_refresh: bool = False):
             "guidance": (
                 "Fundamental quality picks — hold 6-12 weeks. "
                 "These companies have strong earnings growth, high ROE, and reasonable valuations. "
-                "Honor the 8-12% stop. Targets are 20-40% gains. Refreshes every 6 hours."
+"Stops and targets are set from each stock's own volatility — honor the stop. "
+                "Refreshes every 6 hours."
             ),
         }
     except Exception as e:

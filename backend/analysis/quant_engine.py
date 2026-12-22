@@ -7284,6 +7284,17 @@ def _launch_stb_enrichment(picks: list) -> None:
         logger.warning(f"STB enrichment thread could not start (non-fatal): {_e}")
 
 
+def _stb_signal_trust():
+    """Self-learned trust in each entry-timing signal — the same set the
+    Analyze report uses, so both pages grade an entry identically. None (the
+    hand-set weights) on any failure."""
+    try:
+        from predictions.self_learning import active_params
+        return (active_params() or {}).get("signal_trust") or None
+    except Exception:
+        return None
+
+
 def generate_fundamental_picks(force: bool = False) -> dict:
     """
     Generate long-term picks for the STB page.
@@ -7724,7 +7735,10 @@ def generate_fundamental_picks(force: bool = False) -> dict:
             return None
         rets = _np.diff(closes[-62:]) / closes[-62:-1]
         valid_rets = rets[_np.isfinite(rets)]
-        vol_60d = float(_np.std(valid_rets)) * _fm.sqrt(252) * 100 if len(valid_rets) > 1 else 30.0
+        _vol_measured = len(valid_rets) > 1
+        vol_60d = float(_np.std(valid_rets)) * _fm.sqrt(252) * 100 if _vol_measured else 30.0
+        if not _fm.isfinite(vol_60d):
+            _vol_measured = False
         # AQR Defensive: disqualify hyper-volatile stocks from long-term holds
         if vol_60d > 80.0:
             return None
@@ -7808,7 +7822,9 @@ def generate_fundamental_picks(force: bool = False) -> dict:
             "earnings_growth_pct": None, "profit_margin_pct": None,
             "debt_equity": None,
             "momentum_12m_pct": round(mom_12m, 1),
-            "volatility_60d_pct": round(vol_60d, 1) if _fm.isfinite(vol_60d) else None,
+            # None when it had to be assumed: an assumption is never shown,
+            # stored or used for stops as if it were a measurement.
+            "volatility_60d_pct": round(vol_60d, 1) if (_vol_measured and _fm.isfinite(vol_60d)) else None,
             "reasons": reasons[:5],
             "hold_recommendation": "6-12 weeks",
             "hold_class": "position",
@@ -7856,6 +7872,7 @@ def generate_fundamental_picks(force: bool = False) -> dict:
                 continue
             _v60_raw = p.get("volatility_60d")
             vol_60d = float(_v60_raw) if _v60_raw is not None else 30.0
+            _vol_measured2 = _v60_raw is not None and _fm.isfinite(vol_60d)
             if not _fm.isfinite(vol_60d): vol_60d = 30.0         # NaN/inf → moderate vol, no cap bypass
             _comp_raw = p.get("composite_score")
             composite = float(_comp_raw) if _comp_raw is not None else 0.0
@@ -7946,7 +7963,7 @@ def generate_fundamental_picks(force: bool = False) -> dict:
                 "profit_margin_pct": (_stb_fundamentals.get(ticker) or {}).get("profit_margins"),
                 "debt_equity": _de_ratio((_stb_fundamentals.get(ticker) or {}).get("debt_equity")),
                 "momentum_12m_pct": round(momentum, 1),
-                "volatility_60d_pct": round(vol_60d, 1) if _fm.isfinite(vol_60d) else None,
+                "volatility_60d_pct": round(vol_60d, 1) if (_vol_measured2 and _fm.isfinite(vol_60d)) else None,
                 "reasons": reasons[:5] or ["Quant quality + long-term momentum pick"],
                 "hold_recommendation": "6-12 weeks",
                 "hold_class": "position",
@@ -8149,6 +8166,7 @@ def generate_fundamental_picks(force: bool = False) -> dict:
                 news=_c.get("news"),
                 earnings_days=_ned_t,
                 expected_price=_c.get("price"),
+                signal_trust=_stb_signal_trust(),
             )
             _c["timing"] = _t
             _timing_counts[_t.get("grade")] = _timing_counts.get(_t.get("grade"), 0) + 1

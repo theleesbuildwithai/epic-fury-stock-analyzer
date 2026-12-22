@@ -244,7 +244,19 @@ def generate_full_report(ticker: str, period: str = "2y") -> dict:
     # run on the history this report is built from. Pure arithmetic, zero
     # network. None when it cannot be computed.
     timing_raw = _entry_timing(raw_closes, volumes, dates, info,
-                               news_sentiment, earnings_days)
+                               news_sentiment, earnings_days,
+                               signal_trust=(learned or {}).get("signal_trust")
+                               if isinstance(learned, dict) else None)
+
+    # 7e. Market regime and this stock's own volatility — both recorded with
+    # the verdict so the learner can tell which evidence works in which market.
+    try:
+        from analysis.decision_engine import regime_tag, annual_vol
+        _bc = _benchmark_closes(dates[-1] if dates else None, strict=False)
+        regime = regime_tag(_bc) if _bc is not None else None
+        annual_vol_pct = annual_vol(raw_closes)
+    except Exception:
+        regime, annual_vol_pct = None, None
 
     # 8. Autonomous decision — the single "what to do" verdict combining
     # technicals, forecast edge, news, geopolitics, fundamentals and the
@@ -262,6 +274,8 @@ def generate_full_report(ticker: str, period: str = "2y") -> dict:
         timing=timing_raw,
         learned=learned,
         ticker=ticker,
+        regime=regime,
+        annual_vol_pct=annual_vol_pct,
     )
 
     # The entry guidance beside the hold-duration card must say what the
@@ -378,7 +392,8 @@ _VERDICT_ENTRY_GUIDANCE = {
 
 def decide_with_timing(info=None, signal=None, forecast=None, news_sentiment=None,
                        geo=None, tariff=None, earnings_days=None, price_check=None,
-                       events=None, timing=None, learned=None, ticker=None):
+                       events=None, timing=None, learned=None, ticker=None,
+                       regime=None, annual_vol_pct=None):
     """The verdict and the entry call, produced together so they cannot disagree.
 
     Returns (decision, timing_view):
@@ -404,6 +419,8 @@ def decide_with_timing(info=None, signal=None, forecast=None, news_sentiment=Non
             events=events,
             learned=learned,
             ticker=ticker,
+            regime=regime,
+            annual_vol_pct=annual_vol_pct,
         )
     except Exception:
         decision = None
@@ -415,12 +432,14 @@ def decide_with_timing(info=None, signal=None, forecast=None, news_sentiment=Non
     return decision, timing_view
 
 
-def _benchmark_closes(last_date):
+def _benchmark_closes(last_date, strict=True):
     """SPY closes from the quant engine's resident price cache, or None.
 
     Zero network: only a series already in memory is used, and only when its
     last bar is the same session as the stock's last bar — a benchmark that
-    ends on a different day would misstate relative strength.
+    ends on a different day would misstate relative strength. strict=False
+    (the market-regime read, which moves slowly) accepts a series up to five
+    days off.
     """
     try:
         import numpy as np
@@ -433,13 +452,23 @@ def _benchmark_closes(last_date):
         if len(s) < 60:
             return None
         if str(s.index[-1])[:10] != str(last_date)[:10]:
-            return None
+            if strict:
+                return None
+            from datetime import datetime as _dt_bc
+            try:
+                gap = abs((_dt_bc.strptime(str(s.index[-1])[:10], "%Y-%m-%d")
+                           - _dt_bc.strptime(str(last_date)[:10], "%Y-%m-%d")).days)
+            except (TypeError, ValueError):
+                return None
+            if gap > 5:
+                return None
         return np.asarray(s.values, dtype=float)
     except Exception:
         return None
 
 
-def _entry_timing(closes, volumes, dates, info, news_sentiment, earnings_days):
+def _entry_timing(closes, volumes, dates, info, news_sentiment, earnings_days,
+                  signal_trust=None):
     """Entry-timing read for this report's own price history. None on failure."""
     try:
         from analysis.stb_timing import compute_timing
@@ -477,6 +506,7 @@ def _entry_timing(closes, volumes, dates, info, news_sentiment, earnings_days):
             news=news_view,
             earnings_days=earnings_days,
             expected_price=px,
+            signal_trust=signal_trust,
         )
     except Exception:
         return None
@@ -495,6 +525,10 @@ def generate_signal(closes, rsi, macd, trend, volume_analysis,
     score = 0  # Positive = bullish, Negative = bearish
     reasons = []
     series = pd.Series(closes)
+    # Points each factor contributed, kept so the learner can score every
+    # factor on its own instead of only the total.
+    factors = {}
+    _mark = 0
 
     # --- Technical Factor 1: RSI with divergence detection ---
     latest_rsi = next((r for r in reversed(rsi) if r is not None), 50)
@@ -517,6 +551,9 @@ def generate_signal(closes, rsi, macd, trend, volume_analysis,
         score -= 1
         reasons.append(f"RSI elevated at {latest_rsi:.0f}")
 
+    factors["rsi"] = score - _mark
+    _mark = score
+
     # --- Technical Factor 2: EMA crossovers ---
     if len(closes) >= 50:
         ema_9 = float(series.ewm(span=9, adjust=False).mean().iloc[-1])
@@ -537,6 +574,9 @@ def generate_signal(closes, rsi, macd, trend, volume_analysis,
             score -= 1
             reasons.append("Bearish EMA alignment")
 
+    factors["ema"] = score - _mark
+    _mark = score
+
     # --- Technical Factor 3: MACD with histogram momentum ---
     macd_val = macd["macd_line"][-1]
     signal_val = macd["signal_line"][-1]
@@ -556,6 +596,9 @@ def generate_signal(closes, rsi, macd, trend, volume_analysis,
         score -= 1
         reasons.append("MACD below signal line (bearish)")
 
+    factors["macd"] = score - _mark
+    _mark = score
+
     # --- Technical Factor 4: Trend strength ---
     if trend["direction"] == "bullish":
         score += 2
@@ -569,6 +612,9 @@ def generate_signal(closes, rsi, macd, trend, volume_analysis,
     elif trend["direction"] == "slightly_bearish":
         score -= 1
         reasons.append("Mild downtrend pressure")
+
+    factors["trend"] = score - _mark
+    _mark = score
 
     # --- Technical Factor 5: Volume confirmation ---
     # Heavy volume confirms the move the PRICE made that session. It used to
@@ -597,6 +643,9 @@ def generate_signal(closes, rsi, macd, trend, volume_analysis,
     elif vol_trend == "decreasing" and score > 0:
         reasons.append("Warning: declining volume in uptrend")
 
+    factors["volume"] = score - _mark
+    _mark = score
+
     # --- Factor 6: News confirmation (bounded to ±1) ---
     # Stock-specific headline tone can confirm — never create — a signal.
     # |sentiment| must clear 0.25 so neutral chatter stays out of the score.
@@ -610,6 +659,9 @@ def generate_signal(closes, rsi, macd, trend, volume_analysis,
     elif _news_s <= -0.25:
         score -= 1
         reasons.append(f"Stock-specific news tone negative ({_news_s:+.2f})")
+
+    factors["news"] = score - _mark
+    _mark = score
 
     # --- Determine final signal ---
     # WIDER DEAD ZONE: score in [-2, +2] = Hold, not Buy/Sell. Previously
@@ -638,6 +690,7 @@ def generate_signal(closes, rsi, macd, trend, volume_analysis,
         "direction": direction,
         "confidence": confidence,
         "score": score,
+        "factors": factors,
         "reasons": reasons,
         "disclaimer": "This is for educational purposes only. This is NOT financial advice. Always do your own research before investing.",
     }

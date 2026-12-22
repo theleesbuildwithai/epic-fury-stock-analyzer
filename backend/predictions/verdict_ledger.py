@@ -23,6 +23,7 @@ Fail-safe everywhere: a ledger problem must never break an analyze response.
 import json
 import os
 import sqlite3
+import threading
 from datetime import datetime, timedelta
 
 # Outcomes are scored at these calendar-day horizons after the verdict date.
@@ -35,6 +36,51 @@ _MIN_PRICE = 0.01
 
 _ENTRY_CALLS = ("BUY_NOW", "ACCUMULATE", "WAIT", "AVOID")
 _ACTIONS = ("BUY", "ACCUMULATE", "HOLD", "REDUCE", "AVOID")
+
+
+_VERDICT_COLS = (
+    ("prob_up_30_raw", "REAL"), ("prob_up_7_raw", "REAL"),
+    ("base_action", "TEXT"), ("timing_grade", "TEXT"), ("learn_version", "INTEGER"),
+    # What the verdict was built from, kept so every input can be scored on its
+    # own: the entry-timing signals and technical factors, the market regime,
+    # the stock's volatility, the confidence model's read and where the verdict
+    # came from (a page view, the STB fill, or the unattended broad pass).
+    ("signals", "TEXT"), ("regime", "TEXT"), ("vol", "REAL"),
+    ("meta_prob", "REAL"), ("source", "TEXT"))
+_STB_COLS = (
+    ("exit_result", "TEXT"), ("exit_days", "INTEGER"), ("exit_return", "REAL"),
+    ("mfe", "REAL"), ("mae", "REAL"), ("vol", "REAL"))
+_MIGRATE_LOCK = threading.Lock()
+
+
+def _missing_cols(conn):
+    out = []
+    for table, cols in (("verdict_ledger", _VERDICT_COLS), ("stb_pick_ledger", _STB_COLS)):
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        out += [(table, c, t) for c, t in cols if c not in have]
+    return out
+
+
+def _migrate(conn):
+    """Add any missing column. One thread at a time, re-checked inside the
+    lock, each column on its own: two requests arriving together on a database
+    that predates a column can never leave one of them writing to a table the
+    other is still altering (which would lose that write)."""
+    try:
+        if not _missing_cols(conn):
+            return
+        with _MIGRATE_LOCK:
+            for table, col, typ in _missing_cols(conn):
+                try:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+                except Exception:
+                    pass
+            try:
+                conn.commit()
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def _conn():
@@ -119,16 +165,44 @@ def _conn():
         )
     """)
     # Additive migrations — a column is only ever added, never changed.
-    try:
-        have = {r[1] for r in conn.execute("PRAGMA table_info(verdict_ledger)")}
-        for col, typ in (("prob_up_30_raw", "REAL"), ("prob_up_7_raw", "REAL"),
-                         ("base_action", "TEXT"), ("timing_grade", "TEXT"),
-                         ("learn_version", "INTEGER")):
-            if col not in have:
-                conn.execute(f"ALTER TABLE verdict_ledger ADD COLUMN {col} {typ}")
-    except Exception:
-        pass
+    _migrate(conn)
     return conn
+
+
+# A pick's stop and target are judged over the hold they were built for.
+STB_EXIT_DAYS = 84
+_SOURCES = ("user", "stb", "shadow")
+
+
+def signal_snapshot(timing=None, signal=None):
+    """Compact record of the inputs behind a verdict: every entry-timing
+    signal's 0-100 score and every technical factor's points. None when
+    neither is available. Never raises."""
+    out = {}
+    try:
+        if isinstance(timing, dict) and isinstance(timing.get("signals"), list):
+            t = {}
+            for sg in timing["signals"]:
+                if isinstance(sg, dict) and isinstance(sg.get("name"), str):
+                    v = _num(sg.get("score"))
+                    if v is not None:
+                        t[sg["name"][:24]] = round(v, 1)
+            if t:
+                out["t"] = t
+            ts = _num(timing.get("timing_score"))
+            if ts is not None:
+                out["ts"] = round(ts, 1)
+        if isinstance(signal, dict) and isinstance(signal.get("factors"), dict):
+            f = {}
+            for k, v in signal["factors"].items():
+                v = _num(v)
+                if isinstance(k, str) and v is not None:
+                    f[k[:24]] = round(v, 2)
+            if f:
+                out["f"] = f
+    except Exception:
+        return None
+    return out or None
 
 
 def _num(v):
@@ -141,7 +215,8 @@ def _num(v):
         return None
 
 
-def record_verdict(ticker, decision, forecast=None, price=None, date=None):
+def record_verdict(ticker, decision, forecast=None, price=None, date=None,
+                   timing=None, signal=None, source=None):
     """Insert today's verdict for a ticker. One row per ticker per day —
     the FIRST verdict of the day stands (deterministic, no revisionism).
 
@@ -159,6 +234,7 @@ def record_verdict(ticker, decision, forecast=None, price=None, date=None):
 
     day = date or datetime.utcnow().strftime("%Y-%m-%d")
     prob30 = _prob_up_30(forecast)
+    _snap = signal_snapshot(timing, signal)
 
     try:
         conn = _conn()
@@ -167,8 +243,9 @@ def record_verdict(ticker, decision, forecast=None, price=None, date=None):
                 """INSERT OR IGNORE INTO verdict_ledger
                    (ticker, date, action, stance, conviction, composite,
                     components, prob_up_30, price, prob_up_30_raw, learn_version,
-                    prob_up_7_raw, base_action, timing_grade)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    prob_up_7_raw, base_action, timing_grade,
+                    signals, regime, vol, meta_prob, source)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     str(ticker).upper(), day, action,
                     decision.get("stance"),
@@ -181,6 +258,11 @@ def record_verdict(ticker, decision, forecast=None, price=None, date=None):
                     _prob_up_30(forecast, raw=True, days=7),
                     decision.get("base_action") if isinstance(decision.get("base_action"), str) else None,
                     decision.get("timing_grade") if isinstance(decision.get("timing_grade"), str) else None,
+                    (json.dumps(_snap) if _snap else None),
+                    decision.get("regime") if isinstance(decision.get("regime"), str) else None,
+                    _num(decision.get("annual_vol_pct")),
+                    _num(decision.get("meta_prob")),
+                    source if source in _SOURCES else "user",
                 ),
             )
             return cur.rowcount > 0
@@ -414,8 +496,8 @@ def record_stb_pick(ticker, pick, timing, decision, forecast=None, price=None, d
                 """INSERT OR IGNORE INTO stb_pick_ledger
                    (ticker, date, rank, confidence, fundamental_score, entry_call,
                     engine_grade, timing_score, system_action, composite,
-                    prob_up_30, price, stop, target)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    prob_up_30, price, stop, target, vol)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     str(ticker).upper(), day,
                     int(rank) if rank is not None else None,
@@ -431,6 +513,7 @@ def record_stb_pick(ticker, pick, timing, decision, forecast=None, price=None, d
                     px,
                     _pos(pick.get("stop_loss")),
                     _pos(pick.get("target_price")),
+                    _pos(pick.get("volatility_60d_pct")),
                 ),
             )
             return cur.rowcount > 0
@@ -493,6 +576,79 @@ def _score_table(conn, table, horizons, ticker, close_on_or_after,
     return updated
 
 
+def resolve_exit(price, stop, target, path, matured):
+    """Walk a price path forward from an entry and say how the trade ended.
+
+    path: [(high, low, close), ...] for the sessions AFTER the entry, in order,
+    already limited to the hold window. matured: True when the hold window has
+    fully elapsed (a path that ends early is then a time exit; otherwise the
+    trade is still open and None is returned).
+
+    Conservative on purpose: a session that touches both levels counts as the
+    stop. Returns None (still open) or
+      {"result": "stop"|"target"|"time", "days": sessions held,
+       "ret": pct return, "mfe": best pct seen, "mae": worst pct seen}.
+    """
+    px, st, tg = _num(price), _num(stop), _num(target)
+    if px is None or px < _MIN_PRICE or st is None or tg is None or not (0 < st < px < tg):
+        return None
+    best, worst = 0.0, 0.0
+    for i, (hi, lo, cl) in enumerate(path, start=1):
+        worst = min(worst, (lo - px) / px * 100.0)
+        if lo <= st:
+            return {"result": "stop", "days": i, "ret": round((st - px) / px * 100.0, 3),
+                    "mfe": round(best, 3), "mae": round(worst, 3)}
+        best = max(best, (hi - px) / px * 100.0)
+        if hi >= tg:
+            return {"result": "target", "days": i, "ret": round((tg - px) / px * 100.0, 3),
+                    "mfe": round(best, 3), "mae": round(worst, 3)}
+    if matured and path:
+        return {"result": "time", "days": len(path),
+                "ret": round((path[-1][2] - px) / px * 100.0, 3),
+                "mfe": round(best, 3), "mae": round(worst, 3)}
+    return None
+
+
+def _score_stb_exits(conn, ticker, bars, cutoff):
+    """Settle each open pick against its own stop and target: which came
+    first inside the hold, or neither (a time exit)."""
+    if not bars:
+        return 0
+    rows = conn.execute(
+        "SELECT id, date, price, stop, target FROM stb_pick_ledger "
+        "WHERE ticker = ? AND exit_result IS NULL AND stop IS NOT NULL AND target IS NOT NULL",
+        (str(ticker).upper(),)).fetchall()
+    updated = 0
+    for rid, vdate, price, stop, target in rows:
+        try:
+            base = datetime.strptime(vdate, "%Y-%m-%d")
+        except (TypeError, ValueError):
+            continue
+        if bars[0][0] > vdate:
+            continue                      # history does not reach the pick date
+        vp, st, tg = _num(price), _num(stop), _num(target)
+        if vp is None or st is None or tg is None:
+            continue
+        # Split guard, as in _score_table: re-base all three levels together.
+        on_day = [b for b in bars if b[0] <= vdate]
+        if on_day:
+            bc = on_day[-1][3]
+            if not (0.8 <= bc / vp <= 1.25):
+                k = bc / vp
+                vp, st, tg = vp * k, st * k, tg * k
+        end = (base + timedelta(days=STB_EXIT_DAYS)).strftime("%Y-%m-%d")
+        path = [(hi, lo, cl) for d, hi, lo, cl in bars if vdate < d <= end]
+        res = resolve_exit(vp, st, tg, path, matured=(cutoff > end and bars[-1][0] >= end))
+        if res is None:
+            continue
+        conn.execute(
+            "UPDATE stb_pick_ledger SET exit_result=?, exit_days=?, exit_return=?, mfe=?, mae=? "
+            "WHERE id=?",
+            (res["result"], res["days"], res["ret"], res["mfe"], res["mae"], rid))
+        updated += 1
+    return updated
+
+
 def score_pending(ticker, chart_data, as_of=None):
     """Backfill outcomes for this ticker's matured, unscored rows in BOTH
     ledgers using the price history the caller already fetched (list of
@@ -503,7 +659,7 @@ def score_pending(ticker, chart_data, as_of=None):
     """
     if not isinstance(chart_data, list) or not chart_data:
         return 0
-    series = []
+    series, bars = [], []
     for p in chart_data:
         if not isinstance(p, dict):
             continue
@@ -511,6 +667,11 @@ def score_pending(ticker, chart_data, as_of=None):
         c = _num(p.get("close"))
         if isinstance(d, str) and len(d) >= 10 and c is not None and c >= _MIN_PRICE:
             series.append((d[:10], c))
+            hi, lo = _num(p.get("high")), _num(p.get("low"))
+            # A series without intraday range is judged on closes.
+            hi = hi if hi is not None and hi >= c else c
+            lo = lo if lo is not None and _MIN_PRICE <= lo <= c else c
+            bars.append((d[:10], hi, lo, c))
     # Bars dated on or after `as_of` (default: today, UTC) are excluded: the
     # newest bar of a live fetch is a partial session, not a close.
     cutoff = as_of or datetime.utcnow().strftime("%Y-%m-%d")
@@ -518,6 +679,7 @@ def score_pending(ticker, chart_data, as_of=None):
     if not series:
         return 0
     series.sort()
+    bars = sorted(b for b in bars if b[0] < cutoff)
     first_date = series[0][0]
 
     def close_on_or_after(day_iso):
@@ -547,6 +709,7 @@ def score_pending(ticker, chart_data, as_of=None):
             updated += _score_table(conn, "news_ledger", NEWS_HORIZONS,
                                     ticker, close_on_or_after,
                                     first_date, close_on_or_before)
+            updated += _score_stb_exits(conn, ticker, bars, cutoff)
     finally:
         try:
             conn.close()
@@ -584,6 +747,14 @@ def pending_matured_tickers(as_of=None):
                     f"SELECT DISTINCT ticker FROM {table} WHERE {where}",
                     tuple(_cut(h) for h in horizons)):
                 found.add(t)
+        try:
+            for (t,) in conn.execute(
+                    "SELECT DISTINCT ticker FROM stb_pick_ledger WHERE exit_result IS NULL "
+                    "AND stop IS NOT NULL AND target IS NOT NULL AND date <= ?",
+                    (_cut(STB_EXIT_DAYS + 1),)):
+                found.add(t)
+        except Exception:
+            pass
         return sorted(found)
     except Exception:
         return []
@@ -618,7 +789,7 @@ def ledger_rows(table="verdict", limit=1000):
         for row in cur.fetchall():
             rec = dict(zip(cols, row))
             rec.pop("id", None)
-            for jcol in ("components", "sources", "event_classes"):
+            for jcol in ("components", "sources", "event_classes", "signals"):
                 if jcol in rec:
                     try:
                         rec[jcol] = json.loads(rec[jcol] or "{}")
@@ -706,11 +877,50 @@ def stb_accuracy_summary():
                                              if a[f"elig{h}"] else None)
         return rec
 
+    out["exits"] = _stb_exit_summary()
     for call in _ENTRY_CALLS:
         if call in by:
             out["by_entry_call"][call] = _fmt(by[call])
     for name, g in groups.items():
         out["buyable_vs_withheld"][name] = _fmt(g, hits=False)
+    return out
+
+
+def _stb_exit_summary():
+    """How picks actually ended against their own stop and target."""
+    out = {"settled": 0, "open": 0, "stop": 0, "target": 0, "time": 0,
+           "stop_rate_pct": None, "target_rate_pct": None, "avg_exit_return_pct": None,
+           "note": ("Each pick is walked forward from its entry: the stop or the target, "
+                    "whichever is touched first inside 12 weeks, else a time exit. A session "
+                    "that touches both counts as the stop.")}
+    conn = None
+    try:
+        conn = _conn()
+        rows = conn.execute(
+            "SELECT exit_result, exit_return FROM stb_pick_ledger "
+            "WHERE stop IS NOT NULL AND target IS NOT NULL").fetchall()
+    except Exception:
+        return out
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+    rets = []
+    for res, ret in rows:
+        if res in ("stop", "target", "time"):
+            out[res] += 1
+            out["settled"] += 1
+            if _num(ret) is not None:
+                rets.append(float(ret))
+        else:
+            out["open"] += 1
+    if out["settled"]:
+        out["stop_rate_pct"] = round(out["stop"] / out["settled"] * 100.0, 1)
+        out["target_rate_pct"] = round(out["target"] / out["settled"] * 100.0, 1)
+    if rets:
+        out["avg_exit_return_pct"] = round(sum(rets) / len(rets), 2)
     return out
 
 
@@ -741,6 +951,12 @@ def accuracy_summary():
             """SELECT action, prob_up_30, outcome_7, outcome_30
                FROM verdict_ledger"""
         ).fetchall()
+        try:
+            out["by_source"] = {
+                (src or "user"): n for src, n in conn.execute(
+                    "SELECT source, COUNT(*) FROM verdict_ledger GROUP BY source")}
+        except Exception:
+            out["by_source"] = {}
     except Exception as e:
         return {"ok": False, "error": f"ledger read failed: {e}"}
     finally:

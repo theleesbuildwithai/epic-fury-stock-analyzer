@@ -304,6 +304,105 @@ def _event_tilt(events):
 
 _NOTCH_DOWN = {"BUY": "ACCUMULATE", "ACCUMULATE": "HOLD"}
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Market regime + confidence model inputs (shared with the self-learning layer
+# so what is trained and what is applied can never be computed two ways)
+# ─────────────────────────────────────────────────────────────────────────────
+
+REGIMES = ("RISK_ON", "NEUTRAL", "RISK_OFF")
+
+
+def regime_tag(index_closes):
+    """Market regime from an index close series (oldest first), using only the
+    series itself so the same rule can be replayed on any past date.
+
+      RISK_OFF  index below its 200-day average, or 20-day realised volatility
+                above 28% annualised
+      RISK_ON   index above its 50-day average, 50-day above 200-day, and
+                volatility below 18%
+      NEUTRAL   everything else
+    Returns None when the series is too short or unusable."""
+    try:
+        cl = [float(x) for x in index_closes if x is not None]
+        if len(cl) < 210 or any(c <= 0 or c != c for c in cl[-210:]):
+            return None
+        last = cl[-1]
+        sma50 = sum(cl[-50:]) / 50.0
+        sma200 = sum(cl[-200:]) / 200.0
+        import math
+        rets = [math.log(cl[i] / cl[i - 1]) for i in range(len(cl) - 20, len(cl))]
+        mean = sum(rets) / len(rets)
+        vol = math.sqrt(sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)) * math.sqrt(252.0) * 100.0
+        if last < sma200 or vol > 28.0:
+            return "RISK_OFF"
+        if last > sma50 > sma200 and vol < 18.0:
+            return "RISK_ON"
+        return "NEUTRAL"
+    except Exception:
+        return None
+
+
+def annual_vol(closes, n=60):
+    """Annualised volatility (%) of the last n daily log returns, or None."""
+    try:
+        import math
+        cl = [float(x) for x in closes[-(n + 1):]]
+        if len(cl) < 21 or any(c <= 0 or c != c for c in cl):
+            return None
+        rets = [math.log(cl[i] / cl[i - 1]) for i in range(1, len(cl))]
+        mean = sum(rets) / len(rets)
+        var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
+        return math.sqrt(var) * math.sqrt(252.0) * 100.0
+    except Exception:
+        return None
+
+
+META_FEATURES = ("technical", "forecast", "news", "macro_geo", "fundamental",
+                 "timing", "spread", "vol")
+
+
+def meta_features(components, timing_score=None, vol=None):
+    """Feature vector for the confidence model, in META_FEATURES order. Each
+    is centred and scaled to roughly -1..1; a missing input is 0 (neutral)."""
+    comps = components if isinstance(components, dict) else {}
+    vals = []
+    present = []
+    for k in ("technical", "forecast", "news", "macro_geo", "fundamental"):
+        v = _num(comps.get(k))
+        if v is None:
+            vals.append(0.0)
+        else:
+            vals.append(_clamp((v - 50.0) / 25.0, -2.0, 2.0))
+            present.append(v)
+    ts = _num(timing_score)
+    vals.append(0.0 if ts is None else _clamp((ts - 55.0) / 25.0, -2.0, 2.0))
+    spread = (max(present) - min(present)) if len(present) >= 2 else 0.0
+    vals.append(_clamp(spread / 40.0 - 0.6, -1.0, 2.0))
+    vv = _num(vol)
+    vals.append(0.0 if vv is None else _clamp((vv - 30.0) / 20.0, -1.5, 2.5))
+    return vals
+
+
+def meta_probability(model, components, timing_score=None, vol=None):
+    """P(this stock beats the index over the next 30 days) from the learned
+    confidence model, in 0..1, or None when there is no usable model."""
+    try:
+        if not isinstance(model, dict) or not model.get("active"):
+            return None
+        coef = model.get("coef")
+        b0 = _num(model.get("intercept"))
+        if not isinstance(coef, (list, tuple)) or len(coef) != len(META_FEATURES) or b0 is None:
+            return None
+        cs = [_num(c) for c in coef]
+        if any(c is None or abs(c) > 1.5 for c in cs) or abs(b0) > 1.5:
+            return None
+        import math
+        z = b0 + sum(c * x for c, x in zip(cs, meta_features(components, timing_score, vol)))
+        z = _clamp(z, -6.0, 6.0)
+        return 1.0 / (1.0 + math.exp(-z))
+    except Exception:
+        return None
+
 
 def _learned_view(learned):
     """Read the self-learning parameter set defensively. Anything missing,
@@ -312,22 +411,34 @@ def _learned_view(learned):
     L = learned if isinstance(learned, dict) else {}
     base = {"technical": _W_TECHNICAL, "forecast": _W_FORECAST, "news": _W_NEWS,
             "macro_geo": _W_MACRO, "fundamental": _W_FUNDAMENTAL}
-    weights = dict(base)
-    w = L.get("weights")
-    if isinstance(w, dict):
+    def _valid(w):
+        if not isinstance(w, dict):
+            return None
         try:
             cand = {k: float(w[k]) for k in base}
             tot = sum(cand.values())
             if tot > 0 and all(base[k] * 0.45 <= cand[k] / tot <= base[k] * 1.7 for k in base):
-                weights = {k: cand[k] / tot for k in base}
+                return {k: cand[k] / tot for k in base}
         except (KeyError, TypeError, ValueError):
             pass
+        return None
+
+    weights = _valid(L.get("weights")) or dict(base)
+    regime_weights = {}
+    rw = L.get("regime_weights")
+    if isinstance(rw, dict):
+        for rg in REGIMES:
+            v = _valid(rw.get(rg))
+            if v:
+                regime_weights[rg] = v
     shift = _num(L.get("threshold_shift"), 0.0) or 0.0
     gain = _num(L.get("event_gain"), 1.0)
     mem = L.get("ticker_memory")
     guards = L.get("guards")
     return {
         "weights": weights,
+        "regime_weights": regime_weights,
+        "meta": L.get("meta_model") if isinstance(L.get("meta_model"), dict) else None,
         "shift": _clamp(shift, 0.0, 6.0),
         "promotion": L.get("timing_promotion") is not False,
         "memory": mem if isinstance(mem, dict) else {},
@@ -341,7 +452,8 @@ def _learned_view(learned):
 
 def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
                   geo=None, tariff=None, timing=None, earnings_days=None,
-                  price_check=None, events=None, learned=None, ticker=None):
+                  price_check=None, events=None, learned=None, ticker=None,
+                  regime=None, annual_vol_pct=None):
     """Combine every scanner into one autonomous verdict.
 
     All inputs optional; missing inputs score neutral (50). Returns a dict:
@@ -427,7 +539,13 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
     m_dr = m_dr + ev_dr
     m_rk = m_rk + ev_rk
 
+    # Regime-specific weights when the learner has proven a set for the
+    # current market regime; otherwise the all-weather set.
+    regime = regime if regime in REGIMES else None
     _w = LV["weights"]
+    if regime and regime in LV["regime_weights"]:
+        _w = LV["regime_weights"][regime]
+        learned_notes.append(f"{regime.lower().replace('_', '-')} weights")
     composite = (
         t_score * _w["technical"]
         + f_score * _w["forecast"]
@@ -581,6 +699,21 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
             "Price sources differ by "
             + (f"{dev:.1f}%" if dev is not None else "3-10%")
             + " — verdict stands, conviction reduced")
+    # Confidence model — the learned probability that this name beats the
+    # index over the next month, read for the side of the verdict. It scales
+    # conviction (0.6x-1.3x) and never touches the action.
+    meta_prob = None
+    _ts = _num(timing.get("timing_score")) if isinstance(timing, dict) and timing.get("ok") else None
+    _p_beat = meta_probability(LV["meta"], _comp_now, _ts, annual_vol_pct)
+    if _p_beat is not None and action != "HOLD":
+        _p_side = _p_beat if action in ("BUY", "ACCUMULATE") else 1.0 - _p_beat
+        meta_prob = round(_p_side * 100.0, 1)
+        conviction = _clamp(round(conviction * _clamp(1.0 + 4.0 * (_p_side - 0.5), 0.6, 1.3)), 5, 97)
+        learned_notes.append("confidence model")
+        if _p_side < 0.45:
+            guards.append(
+                f"Confidence model: calls like this one have been right about {_p_side * 100:.0f}% "
+                f"of the time — conviction reduced")
     risks = guards + risks
 
     # A bullish read that a guard cut to HOLD is not "no edge either way":
@@ -615,6 +748,12 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
         # consumed (None = no graded timing read was available).
         "base_action": base_action,
         "timing_grade": timing_grade,
+        # Market regime and stock volatility the verdict was formed in, and the
+        # confidence model's read of it (None until a model has been proven).
+        "regime": regime,
+        "annual_vol_pct": (round(_num(annual_vol_pct), 1)
+                           if _num(annual_vol_pct) is not None else None),
+        "meta_prob": meta_prob,
         # Which self-learned parameter set produced this verdict.
         "learning": {"version": LV["version"], "applied": learned_notes[:4]},
     }

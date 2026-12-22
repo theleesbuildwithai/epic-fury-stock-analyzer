@@ -565,8 +565,8 @@ function PickRow({ p, rank, cash, expanded, onToggle, qhfSig }) {
   const alloc = calcAlloc(cash, p.entry_price, p.rank || rank, p.timing?.entry_plan?.size_factor)
   const actionable = !!(p.timing && p.timing.ok && ['BUY_NOW', 'ACCUMULATE'].includes(p.timing.grade))
   const rrColor = !p.reward_risk_ratio ? 'text-neutral-500'
-    : p.reward_risk_ratio >= 3 ? 'text-emerald-400'
-    : p.reward_risk_ratio >= 2 ? 'text-neutral-300'
+    : p.reward_risk_ratio >= 1.5 ? 'text-emerald-400'
+    : p.reward_risk_ratio >= 1.2 ? 'text-neutral-300'
     : 'text-rose-400'
 
   const reasons = Array.isArray(p.reasons) ? p.reasons.filter(Boolean) : []
@@ -689,6 +689,19 @@ function PickRow({ p, rank, cash, expanded, onToggle, qhfSig }) {
             <span className="text-xs text-neutral-600">No signal details available for this pick.</span>
           )}
           <TimingPanel t={p.timing} stopLoss={p.stop_loss} />
+
+          {/* How the stop and target were set — only when the server sent it */}
+          {p.levels && p.levels.basis && p.stop_loss != null && p.target_price != null && (
+            <div className="mt-3 text-[11px] text-neutral-500 leading-relaxed">
+              <span className="font-bold text-neutral-400">Stop &amp; target:</span>{' '}
+              <span className="font-mono text-rose-300/90">{fmtPrice(p.stop_loss)}</span>
+              {p.levels.stop_pct != null && <span> ({'−'}{p.levels.stop_pct}%)</span>}
+              {' / '}
+              <span className="font-mono text-emerald-300/90">{fmtPrice(p.target_price)}</span>
+              {p.levels.target_pct != null && <span> (+{p.levels.target_pct}%)</span>}
+              {'. '}{p.levels.basis}
+            </div>
+          )}
           <QHFFactors sig={qhfSig} />
 
           {/* Buy this pick → carry entry/stop/target into the Watchlist sell engine */}
@@ -1135,7 +1148,7 @@ export default function SymbolsToBuy() {
             <span><span className="font-bold text-neutral-400">Rev Gr</span> = YoY revenue growth</span>
             <span><span className="font-bold text-neutral-400">ROE</span> = Return on equity</span>
             <span><span className="font-bold text-neutral-400">PEG</span> = Price/earnings-to-growth ({"<"}1.5 = good)</span>
-            <span><span className="font-bold text-neutral-400">R:R</span> = Reward:risk ratio (3x+ = ideal)</span>
+            <span><span className="font-bold text-neutral-400">R:R</span> = Reward:risk ratio. Stop and target are sized from each stock’s own volatility, so the target is a level it can realistically reach</span>
             <span><span className="font-bold text-neutral-400">Timing</span> = short-term entry grade (Buy Now / Accumulate / Wait / Avoid)</span>
             <span><span className="font-bold text-neutral-400">Click any column header</span> to sort · <span className="font-bold text-neutral-400">Click row</span> to expand signals</span>
           </div>
