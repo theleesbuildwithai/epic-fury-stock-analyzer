@@ -5729,6 +5729,9 @@ def system_health(request: Request):
                 "running", "last_run", "recorded", "skipped", "failed", "last_error")}
             out["learning"]["replay_build"] = {k: _replay_state.get(k) for k in (
                 "running", "last_run", "built", "failed", "restored", "last_error")}
+            out["learning"]["index_series"] = dict(_bench_info)
+            out["learning"]["cycle_skipped"] = _learning_state.get("skipped")
+            out["learning"]["session_log"] = {"written": _session_log["written"], "last": _session_log["last"]}
         except Exception:
             out["learning"] = {"enabled": None}
     except Exception:
@@ -6170,31 +6173,71 @@ def _verdict_ledger_autosweep():
             logger.debug(f"ledger autosweep non-fatal: {_vse}")
         # Learn from whatever was just scored. Runs every cycle, traffic or not.
         try:
-            _run_learning_cycle()
+            _learning_cycle_with_retry(_t_vs.sleep)
         except Exception as _lce:
             logger.debug(f"learning cycle non-fatal: {_lce}")
 
 
+_bench_info = {"source": "none", "points": 0, "last": None}
+
+
+def _bench_clean(pairs):
+    """[(date, close)] → sorted, de-duplicated, ISO-dated, positive closes."""
+    out = {}
+    for item in pairs or []:
+        try:
+            d, c = item
+            d = str(d)[:10]
+            datetime.strptime(d, "%Y-%m-%d")
+            c = float(c)
+            if c > 0 and c == c and c != float("inf"):
+                out[d] = c
+        except Exception:
+            continue
+    return sorted(out.items())
+
+
+def _bench_usable(series):
+    """A series the learner can trust as the index: a year-ish of closes that
+    reaches the last few sessions. A resident copy that stopped updating weeks
+    ago must not silently stand in for the index."""
+    try:
+        if len(series) < 200:
+            return False
+        last = datetime.strptime(series[-1][0], "%Y-%m-%d")
+        return (_utc_clock() - last).days <= 7
+    except Exception:
+        return False
+
+
 def _learning_benchmark():
-    """Index closes for the learner: [(date, close)]. One request per cycle
-    (6 h); the resident quant-engine series is used when it is already there."""
+    """Index closes for the learner and the scorecard: [(date, close)].
+    The resident quant-engine series is used when it is usable; otherwise one
+    cached history request. Each source is checked before it is accepted, and
+    the one in use is reported (source, points, last date)."""
     try:
         import analysis.quant_engine as _qe_lb
         ent = (getattr(_qe_lb, "_PRICE_DATA_LASTGOOD", None) or {}).get("SPY")
         df = ent.get("df") if isinstance(ent, dict) else ent
         if df is not None and "Close" in getattr(df, "columns", []):
             sr = df["Close"].dropna()
-            if len(sr) >= 200:
-                return [(str(i)[:10], float(v)) for i, v in sr.items()]
+            series = _bench_clean((str(i)[:10], v) for i, v in sr.items())
+            if _bench_usable(series):
+                _bench_info.update(source="resident", points=len(series), last=series[-1][0])
+                return series
     except Exception:
         pass
     try:
         from analysis.market_data import get_historical_data
         hist = get_historical_data("SPY", "1y") or []
-        return [(str(p.get("date"))[:10], p.get("close")) for p in hist
-                if isinstance(p, dict) and p.get("date") and p.get("close")]
+        series = _bench_clean((p.get("date"), p.get("close")) for p in hist if isinstance(p, dict))
+        if _bench_usable(series):
+            _bench_info.update(source="history", points=len(series), last=series[-1][0])
+            return series
     except Exception:
-        return []
+        pass
+    _bench_info.update(source="none", points=0, last=None)
+    return []
 
 
 _learning_state = {"running": False, "last": None}
@@ -6217,8 +6260,18 @@ def _run_learning_cycle():
     _learning_state["running"] = True
     try:
         from predictions.self_learning import run_cycle
-        res = run_cycle(benchmark_series=_learning_benchmark())
+        # Nothing is learned without the index. Results are judged net of it;
+        # a cycle run without it would grade a falling market as bad stock
+        # calls. The cycle is skipped and retried instead (settings stay put).
+        _series = _learning_benchmark()
+        if not _series:
+            _learning_state["skipped"] = "index series unavailable"
+            _learning_state["skips"] = _learning_state.get("skips", 0) + 1
+            return None
+        _learning_state["skipped"] = None
+        res = run_cycle(benchmark_series=_series)
         _learning_state["last"] = res
+        _scorecard_cache["at"] = 0.0
         if res.get("changed"):
             logger.info(f"self-learning v{res.get('version')}: " + " | ".join(res.get("changes") or []))
             try:
@@ -6232,6 +6285,22 @@ def _run_learning_cycle():
         return None
     finally:
         _learning_state["running"] = False
+
+
+_LEARN_RETRY_WAIT = 600.0
+_LEARN_RETRIES = 6
+
+
+def _learning_cycle_with_retry(sleep):
+    """Run a learning cycle; when it was skipped for want of the index series,
+    try again every ten minutes (six times) rather than waiting six hours."""
+    for _i in range(_LEARN_RETRIES + 1):
+        _run_learning_cycle()
+        if not _learning_state.get("skipped"):
+            return True
+        if _i < _LEARN_RETRIES:
+            sleep(_LEARN_RETRY_WAIT)
+    return False
 
 
 _session_log = {"key": None, "done_day": None, "written": 0, "last": None}
@@ -6323,7 +6392,9 @@ def _scorecard_inputs():
                 pass
         data = {"led": led, "bench": bench}
         _scorecard_cache["data"] = data
-        _scorecard_cache["at"] = _t_sc.time()
+        # Without an index series the result is held for one minute only, so
+        # a failed fetch right after a restart is retried, not kept.
+        _scorecard_cache["at"] = _t_sc.time() if bench.ok() else _t_sc.time() - _SCORECARD_TTL + 60.0
         return data
 
 
@@ -6630,6 +6701,7 @@ def learning_scorecard(request: Request, ticker: str = ""):
         out = _sc.build(led.get("verdict"), led.get("stb"), led.get("news"), led.get("market"),
                         inp["bench"], ticker=t or None)
         out["benchmark"] = bool(inp["bench"].ok())
+        out["benchmark_source"] = dict(_bench_info)
         out["corrections"] = []
         out["memory"] = None
         try:

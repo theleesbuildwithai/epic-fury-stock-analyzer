@@ -335,6 +335,7 @@ def body(resp):
     return json.loads(resp.body) if hasattr(resp, "body") else resp
 
 
+_REAL_BENCH = main._learning_benchmark
 main._learning_benchmark = lambda: series
 SUMMARY = {"gainers": [], "losers": [], "trading_date": TD, "market_open": True,
            "market_overview": dict(OV, advancing=66, declining=30)}
@@ -438,6 +439,122 @@ main._scorecard_cache.update(at=0.0, data=None)
 res = body(main.learning_scorecard(Req()))
 check("no index series: still graded (on raw returns) and flagged",
       res.get("ok") and res["benchmark"] is False and res["analyze"]["record"]["graded"] >= 3)
+
+# ── 10b. Index series: validated, never silently stale ───────────────────────
+print("[10b] index series")
+import pandas as pd
+import analysis.quant_engine as qe
+import analysis.market_data as md
+
+main._learning_benchmark = _REAL_BENCH
+NOW = datetime(2026, 12, 23, 4, 0)
+main._utc_clock = lambda: NOW
+
+
+def daily(n, end, px0=100.0):
+    out, d_, px_ = [], end, px0
+    while len(out) < n:
+        if d_.weekday() < 5:
+            out.append((d_.strftime("%Y-%m-%d"), px_))
+            px_ += 0.1
+        d_ -= timedelta(days=1)
+    return list(reversed(out))
+
+
+GOOD = daily(250, datetime(2026, 12, 22))
+STALE = daily(250, datetime(2026, 11, 20))
+check("clean drops junk rows, de-duplicates and sorts",
+      main._bench_clean([("2026-12-02", 5), ("2026-12-01", "4"), ("bad", 3), ("2026-12-03", -1), ("2026-12-04", float("nan")),
+                         None, ("2026-12-01", 6), (0, 1), ("2026-12-05",)])
+      == [("2026-12-01", 6.0), ("2026-12-02", 5.0)])
+check("usable: a year of closes reaching this week", main._bench_usable(GOOD) is True)
+check("not usable: stopped updating a month ago", main._bench_usable(STALE) is False)
+check("not usable: too short / empty / junk", not main._bench_usable(GOOD[-50:]) and not main._bench_usable([])
+      and not main._bench_usable(None) and not main._bench_usable([("x", 1)] * 300))
+
+
+def frame(series_, tz=False, ints=False):
+    idx = list(range(len(series_))) if ints else pd.to_datetime([d_ for d_, _ in series_])
+    if tz and not ints:
+        idx = idx.tz_localize("US/Eastern")
+    return pd.DataFrame({"Close": [c for _, c in series_]}, index=idx)
+
+
+HIST = []
+FETCH = []
+md.get_historical_data = lambda t, period="1y", *a, **k: (FETCH.append(t), HIST)[1]
+qe._PRICE_DATA_LASTGOOD.clear()
+qe._PRICE_DATA_LASTGOOD["SPY"] = {"df": frame(GOOD), "ts": 0}
+r = main._learning_benchmark()
+check("a fresh resident series is used, with no request", r == GOOD and FETCH == []
+      and main._bench_info["source"] == "resident" and main._bench_info["last"] == "2026-12-22")
+qe._PRICE_DATA_LASTGOOD["SPY"] = {"df": frame(GOOD, tz=True), "ts": 0}
+check("a timezone-aware resident index reads the same", main._learning_benchmark() == GOOD)
+HIST = [{"date": d_, "close": c} for d_, c in GOOD]
+for name, ent in (("stale", {"df": frame(STALE), "ts": 0}), ("integer-indexed", {"df": frame(GOOD, ints=True), "ts": 0}),
+                  ("short", {"df": frame(GOOD[-30:]), "ts": 0}), ("no Close column", {"df": pd.DataFrame({"x": [1]}), "ts": 0}),
+                  ("multi-column", {"df": pd.DataFrame({("Close", "SPY"): [1.0], ("Close", "QQQ"): [2.0]}), "ts": 0}),
+                  ("not a frame", {"df": "junk"}), ("None", None)):
+    qe._PRICE_DATA_LASTGOOD["SPY"] = ent
+    FETCH.clear()
+    r = main._learning_benchmark()
+    check(f"resident series {name}: falls through to the history request", r == GOOD and FETCH == ["SPY"]
+          and main._bench_info["source"] == "history", (len(r), FETCH, main._bench_info))
+qe._PRICE_DATA_LASTGOOD.clear()
+for name, h in (("empty", []), ("stale", [{"date": d_, "close": c} for d_, c in STALE]), ("junk", ["x", None, {"date": 1}]),
+                ("None", None)):
+    HIST = h
+    check(f"history {name}: no series rather than a wrong one", main._learning_benchmark() == []
+          and main._bench_info["source"] == "none")
+md.get_historical_data = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+check("a failing history request never escapes", main._learning_benchmark() == [])
+
+# The learning cycle: nothing is learned without the index, and it retries.
+RUNS = []
+_real_cycle = sl.run_cycle
+sl.run_cycle = lambda benchmark_series=None, today=None: (RUNS.append(len(benchmark_series or [])), {"changed": False})[1]
+main._learning_state.update(running=False, skipped=None, skips=0)
+check("no index series: the cycle is skipped, not run blind", main._run_learning_cycle() is None and RUNS == []
+      and main._learning_state["skipped"] == "index series unavailable" and main._learning_state["running"] is False)
+SLEEPS = []
+ATT = {"n": 0}
+
+
+def flaky(t, period="1y", *a, **k):
+    ATT["n"] += 1
+    return [{"date": d_, "close": c} for d_, c in GOOD] if ATT["n"] >= 3 else []
+
+
+md.get_historical_data = flaky
+check("the cycle retries every ten minutes until the index arrives, then runs once",
+      main._learning_cycle_with_retry(SLEEPS.append) is True and SLEEPS == [600.0, 600.0] and RUNS == [250]
+      and main._learning_state["skipped"] is None, (SLEEPS, RUNS))
+md.get_historical_data = lambda *a, **k: []
+SLEEPS.clear()
+RUNS.clear()
+check("it gives up after six retries and leaves the settings alone",
+      main._learning_cycle_with_retry(SLEEPS.append) is False and len(SLEEPS) == 6 and RUNS == [])
+sl.run_cycle = _real_cycle
+
+# The scorecard does not hold a missing index for ten minutes.
+main._scorecard_cache.update(at=0.0, data=None)
+res = body(main.learning_scorecard(Req()))
+check("scorecard without the index says so and names the source",
+      res["benchmark"] is False and res["benchmark_source"]["source"] == "none")
+md.get_historical_data = lambda *a, **k: [{"date": d_, "close": c} for d_, c in GOOD]
+import time as _tm
+_real_time = _tm.time
+_T0 = _real_time()
+_tm.time = lambda: _T0 + 61
+res = body(main.learning_scorecard(Req()))
+_tm.time = _real_time
+check("…and picks the index up a minute later, not ten",
+      res["benchmark"] is True and res["benchmark_source"]["source"] == "history", res.get("benchmark_source"))
+sh = body(main.system_health(Req()))
+check("system-health reports the index series, skipped cycles and the session log",
+      sh["learning"]["index_series"]["source"] == "history" and "cycle_skipped" in sh["learning"]
+      and "session_log" in sh["learning"], sh.get("learning"))
+main._utc_clock = lambda: datetime.utcnow()
 
 # ── 11. The record drives adjustments ────────────────────────────────────────
 print("[11] adjustments")
