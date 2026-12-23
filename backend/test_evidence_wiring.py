@@ -283,7 +283,15 @@ HIST = {"SPY": make_bars(760, 1), "RB1": make_bars(760, 2), "RB2": make_bars(760
 import analysis.market_data as md
 md.get_historical_data = lambda t, period="1y", *a, **k: HIST.get(t, [])
 main._evidence_universe = lambda: ["RB1", "RB2", "GONE"]
+BACKUPS = []
+_bk0 = rp.backup_to_s3
+rp.backup_to_s3 = lambda: BACKUPS.append(rp.status()["tickers"]) or True
+main._REPLAY_CHECKPOINT = 1
 res = main._replay_build()
+rp.backup_to_s3 = _bk0
+main._REPLAY_CHECKPOINT = 5
+check("the replay store is checkpointed while it builds, not only at the end",
+      BACKUPS[:2] == [1, 2] and len(BACKUPS) == 3, BACKUPS)
 st = rp.status()
 check("replay build stores the stocks it could price", res["built"] == 2 and st["tickers"] >= 2 and st["rows"] > 100, (res, st))
 check("a stock with no history is counted as failed, nothing invented", res["failed"] == 1)

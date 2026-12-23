@@ -6279,6 +6279,7 @@ _SHADOW_ENABLED = os.environ.get("SHADOW_ENABLED", "1") != "0"
 _REPLAY_ENABLED = os.environ.get("REPLAY_ENABLED", "1") != "0"
 _SHADOW_SPACING = 8.0
 _REPLAY_SPACING = 15.0
+_REPLAY_CHECKPOINT = 5      # back the replay store up every N stocks built
 _shadow_state = {"running": False, "last_day": None, "last_run": None, "recorded": 0,
                  "skipped": 0, "failed": 0, "last_error": ""}
 _replay_state = {"running": False, "last_run": None, "built": 0, "failed": 0,
@@ -6431,6 +6432,15 @@ def _replay_build(max_tickers: int = 200) -> dict:
                 if _rp.store_ticker(t, res):
                     _replay_state["built"] += 1
                     consec = 0
+                    # Checkpoint as it goes. A full build takes hours on this
+                    # instance; backing up only at the end meant any restart
+                    # or deploy inside that window threw the whole build away.
+                    if _replay_state["built"] % _REPLAY_CHECKPOINT == 0:
+                        try:
+                            _rp.backup_to_s3()
+                            _replay_state["checkpoints"] = _replay_state.get("checkpoints", 0) + 1
+                        except Exception:
+                            pass
                 else:
                     _replay_state["failed"] += 1
                     _replay_state["last_error"] = f"{t}: {res.get('error')}"
