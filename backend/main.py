@@ -6234,6 +6234,99 @@ def _run_learning_cycle():
         _learning_state["running"] = False
 
 
+_session_log = {"key": None, "done_day": None, "written": 0, "last": None}
+
+
+def _record_session_safe(summary):
+    """Log the Daily Summary's session breadth to the market ledger. Called on
+    every page read; writes at most once per (session, open/closed) state.
+    Never raises, never slows the page."""
+    try:
+        if not isinstance(summary, dict):
+            return False
+        td, ov = summary.get("trading_date"), summary.get("market_overview")
+        if not td or not isinstance(ov, dict):
+            return False
+        final = not bool(summary.get("market_open"))
+        if final:
+            # "Closed" before the opening bell is not a closing read: a bar
+            # dated today that appears pre-market must never be stored as the
+            # session's final breadth.
+            import pytz as _tz_sl
+            et = _tz_sl.utc.localize(_utc_clock()).astimezone(_tz_sl.timezone("US/Eastern"))
+            if str(td)[:10] > et.strftime("%Y-%m-%d"):
+                return False
+            if str(td)[:10] == et.strftime("%Y-%m-%d") and et.hour * 60 + et.minute < 16 * 60 + 5:
+                return False
+        key = (str(td)[:10], final, ov.get("advancing"), ov.get("declining"))
+        if _session_log["key"] == key:
+            return False
+        _session_log["key"] = key
+        from predictions.verdict_ledger import record_session as _rs
+        wrote = bool(_rs(ov, td, final=final))
+        if wrote:
+            _session_log["written"] += 1
+            _session_log["last"] = str(td)[:10]
+            _scorecard_cache["at"] = 0.0
+            if final:
+                try:
+                    from predictions.db_persistence import request_backup as _rb_sl
+                    _rb_sl("session-breadth")
+                except Exception:
+                    pass
+        return wrote
+    except Exception:
+        return False
+
+
+def _session_autolog():
+    """After the US close on weekdays, log the session once even if nobody
+    opened Daily Summary. One cached summary read; stops for the day as soon
+    as a closed-market read has been seen."""
+    try:
+        now = _utc_clock()
+        mins = now.hour * 60 + now.minute
+        day = now.strftime("%Y-%m-%d")
+        if now.weekday() >= 5 or not (20 * 60 + 15 <= mins <= 23 * 60 + 45):
+            return False
+        if _session_log["done_day"] == day:
+            return False
+        out = get_daily_summary()
+        if isinstance(out, dict) and out.get("trading_date") and not out.get("market_open"):
+            _session_log["done_day"] = day
+        return _record_session_safe(out)
+    except Exception:
+        return False
+
+
+_scorecard_cache = {"at": 0.0, "data": None}
+_scorecard_lock = threading.Lock()
+_SCORECARD_TTL = 600.0
+
+
+def _scorecard_inputs():
+    """Ledger rows with index-relative results attached, held for ten minutes.
+    One database read and no network when the index series is resident."""
+    import time as _t_sc
+    if _scorecard_cache["data"] is not None and _t_sc.time() - _scorecard_cache["at"] < _SCORECARD_TTL:
+        return _scorecard_cache["data"]
+    with _scorecard_lock:
+        if _scorecard_cache["data"] is not None and _t_sc.time() - _scorecard_cache["at"] < _SCORECARD_TTL:
+            return _scorecard_cache["data"]
+        from predictions import self_learning as _sl_sc
+        led = _sl_sc._read_ledgers()
+        bench = _sl_sc.Bench(_learning_benchmark())
+        for name, hz in (("verdict", (7, 30)), ("stb", (7, 30, 60)), ("news", (1, 3, 7))):
+            try:
+                _sl_sc.add_excess(led.get(name) or [], hz, bench)
+            except Exception:
+                pass
+        data = {"led": led, "bench": bench}
+        _scorecard_cache["data"] = data
+        _scorecard_cache["at"] = _t_sc.time()
+        return data
+
+
 def _stb_pregrade_loop():
     """Grade the Symbols-to-Buy list without waiting for a visitor: a new UTC
     day (or a rebuilt list) otherwise shows "Grading" to the first person in.
@@ -6250,6 +6343,7 @@ def _stb_pregrade_loop():
             api_symbols_to_buy(_R(), force_refresh=False)
         except Exception as _pge:
             logger.debug(f"stb pregrade non-fatal: {_pge}")
+        _session_autolog()
         _t_pg.sleep(900)
 
 
@@ -6518,6 +6612,41 @@ def learning_state(request: Request):
         return {"ok": False, "error": str(_e)[:200]}
 
 
+@app.get("/api/learning-scorecard")
+def learning_scorecard(request: Request, ticker: str = ""):
+    """Every graded call on the site: what was good, what was bad, which input
+    misled, which names keep being misjudged, and what the system has changed
+    about itself as a result. `ticker` narrows the stock-level sections."""
+    check_rate_limit(request.client.host)
+    import re as _re_sc
+    t = (ticker or "").upper().strip()
+    if t and not _re_sc.match(r"^[A-Z0-9.\-^=]{1,10}$", t):
+        raise HTTPException(status_code=400, detail="Invalid ticker")
+    try:
+        from predictions import scorecard as _sc
+        from fastapi.encoders import jsonable_encoder
+        inp = _scorecard_inputs()
+        led = inp["led"]
+        out = _sc.build(led.get("verdict"), led.get("stb"), led.get("news"), led.get("market"),
+                        inp["bench"], ticker=t or None)
+        out["benchmark"] = bool(inp["bench"].ok())
+        out["corrections"] = []
+        out["memory"] = None
+        try:
+            from predictions.self_learning import state_report as _sr_sc
+            st = _sr_sc()
+            out["corrections"] = [h for h in (st.get("history") or []) if isinstance(h, dict)][:6]
+            out["learning_version"] = st.get("version")
+            if t:
+                mem = (_learned_params_safe() or {}).get("ticker_memory") or {}
+                out["memory"] = mem.get(t) if isinstance(mem.get(t), dict) else None
+        except Exception:
+            pass
+        return JSONResponse(content=jsonable_encoder(out))
+    except Exception as _e:
+        return {"ok": False, "error": str(_e)[:200]}
+
+
 try:
     threading.Thread(target=_verdict_ledger_autosweep, daemon=True,
                      name="verdict-ledger-autosweep").start()
@@ -6731,7 +6860,9 @@ def daily_summary(request: Request, watchlist: str = ""):
     if len(watchlist) > 500:
         raise HTTPException(status_code=400, detail="Watchlist too long")
     try:
-        return get_daily_summary(watchlist_tickers=watchlist if watchlist else None)
+        _ds_out = get_daily_summary(watchlist_tickers=watchlist if watchlist else None)
+        _record_session_safe(_ds_out)
+        return _ds_out
     except Exception as e:
         logger.error(f"Daily summary error: {e}")
         return {"gainers": [], "losers": []}

@@ -73,6 +73,8 @@ PRIOR = {
     "timing_promotion": True,
     "ticker_memory": {},
     "guards": [],
+    "lead_guards": [],          # inputs whose bullish calls keep grading bad
+    "breadth_caution": None,    # latest session's breadth has preceded a weaker index
     "news_blend": {"stock": 0.55, "market": 0.25, "sector": 0.20},
     "source_trust": {},
     "geo_scores": {"CRITICAL": 25.0, "ELEVATED": 40.0},
@@ -397,6 +399,28 @@ def sanitize(params):
                                "avg": round(_num(g.get("avg")) or 0.0, 2),
                                "t": round(_num(g.get("t")) or 0.0, 2)})
     out["guards"] = guards
+    lead, seen = [], set()
+    if isinstance(p.get("lead_guards"), list):
+        for g in p["lead_guards"][:40]:
+            c = g.get("component") if isinstance(g, dict) else None
+            if c in COMPONENTS and c not in seen:
+                seen.add(c)
+                lead.append({"component": c, "n": int(_num(g.get("n")) or 0),
+                             "good": int(_num(g.get("good")) or 0),
+                             "bad": int(_num(g.get("bad")) or 0)})
+    out["lead_guards"] = lead
+    bc = p.get("breadth_caution")
+    out["breadth_caution"] = None
+    if isinstance(bc, dict) and bc.get("bucket") in _BREADTH_BUCKETS and isinstance(bc.get("date"), str):
+        try:
+            datetime.strptime(bc["date"][:10], "%Y-%m-%d")
+            avg = _num(bc.get("avg"))
+            if avg is not None and avg < 0:
+                out["breadth_caution"] = {"bucket": bc["bucket"], "date": bc["date"][:10],
+                                          "avg": round(_clamp(avg, -20.0, 0.0), 2),
+                                          "n": int(_num(bc.get("n")) or 0)}
+        except (TypeError, ValueError):
+            pass
     out["news_blend"] = _norm_blend(p.get("news_blend") if isinstance(p.get("news_blend"), dict) else {})
     trust = {}
     if isinstance(p.get("source_trust"), dict):
@@ -799,6 +823,94 @@ def learn_guards(rows, today, current):
     status = "adopt" if (tested or current) else "insufficient"
     return {"proposal": out, "status": status,
             "evidence": {"candidates_tested": tested, "bullish_rows": len(bull)}}
+
+
+_BREADTH_BUCKETS = ("broad advance", "mixed", "broad decline")
+LEAD_MIN_INDEPENDENT = 12      # separate stock-weeks before an input can be judged
+LEAD_ADOPT, LEAD_RETIRE = 45.0, 50.0   # upper bound of the good rate, percent
+SESSION_MIN = 20
+
+
+def learn_lead_guards(rows, today, current):
+    """Lessons from the scorecard. Every graded bullish verdict names the
+    input that argued hardest for it. When the calls led by one input have
+    graded bad more often than good — beyond what chance allows, on separate
+    stock-weeks, and still true in the later half of the record — bullish calls
+    led by that input are stepped one notch toward Hold.
+
+    Recomputed from scratch each cycle: a lesson clears itself as soon as the
+    record stops supporting it."""
+    from predictions import scorecard as sc
+    active = {g["component"] for g in current or [] if isinstance(g, dict)}
+    by = {}
+    for r in rows:
+        if str(r.get("action") or "").upper() not in sc.BULL:
+            continue
+        g = sc.grade_verdict(r)
+        if not g.get("final") or g["grade"] not in ("GOOD", "BAD"):
+            continue
+        a = sc.attribute(r, g)
+        if not a:
+            continue
+        by.setdefault(a["component"], []).append((r, g["grade"]))
+    out, ev = [], {}
+    for comp, items in by.items():
+        items.sort(key=lambda x: str(x[0].get("date")))
+        good = sum(1 for _, gr in items if gr == "GOOD")
+        bad = len(items) - good
+        clusters = {(r.get("ticker"), _week(r.get("date"))) for r, _ in items}
+        n_ind = min(len(items), len(clusters))
+        rate = good / float(len(items))
+        _lo, hi = sc.wilson(round(rate * n_ind), n_ind)
+        late = items[len(items) // 2:]
+        late_bad = sum(1 for _, gr in late if gr == "BAD")
+        late_ok = len(late) >= 4 and late_bad > len(late) - late_bad
+        ev[comp] = {"good": good, "bad": bad, "independent": n_ind, "upper_good_rate": hi}
+        if n_ind < LEAD_MIN_INDEPENDENT or hi is None:
+            continue
+        bar = LEAD_RETIRE if comp in active else LEAD_ADOPT     # hysteresis
+        if hi < bar and late_ok:
+            out.append({"component": comp, "n": n_ind, "good": good, "bad": bad})
+    tested = any(v["independent"] >= LEAD_MIN_INDEPENDENT for v in ev.values())
+    return {"proposal": out, "status": "adopt" if (tested or active) else "insufficient",
+            "evidence": ev}
+
+
+def learn_session(market_rows, bench, today):
+    """Daily Summary breadth → market stance. When the most recent closed
+    session's breadth (broad advance / mixed / broad decline) has, on this
+    system's own log, been followed by a reliably weaker index over the next
+    three days, the market stance carries a caution until the next session."""
+    from predictions import scorecard as sc
+    rows = [r for r in market_rows or [] if isinstance(r, dict) and r.get("date")
+            and _num(r.get("adv_pct")) is not None and r.get("breadth_final")]
+    rows.sort(key=lambda r: str(r["date"]))
+    scored = []
+    for r in rows:
+        fwd = None
+        try:
+            fwd = bench.ret(str(r["date"])[:10], 3) if bench is not None and bench.ok() else None
+        except Exception:
+            fwd = None
+        if fwd is not None:
+            scored.append((r, sc.breadth_bucket(r["adv_pct"]), fwd))
+    ev = {"sessions": len(rows), "scored": len(scored)}
+    if len(scored) < SESSION_MIN or not rows:
+        return {"proposal": None, "status": "insufficient", "evidence": ev}
+    last = rows[-1]
+    bucket = sc.breadth_bucket(last["adv_pct"])
+    ev["latest"] = {"date": str(last["date"])[:10], "bucket": bucket}
+    proposal = None
+    if _age_days(str(last["date"])[:10], today) <= 4:
+        same = [(r, f) for r, b, f in scored if b == bucket]
+        if len(same) >= SESSION_MIN:
+            mean, t, n_eff = wmean_t([f for _, f in same], evidence_weights([r for r, _ in same], today))
+            ev["bucket"] = {"sessions": len(same), "avg_3d": round(mean, 2) if mean is not None else None,
+                            "t": round(t, 2) if t is not None else None}
+            if mean is not None and t is not None and n_eff >= 12.0 and mean <= -0.3 and t <= -2.0:
+                proposal = {"bucket": bucket, "date": str(last["date"])[:10],
+                            "avg": round(mean, 2), "n": len(same)}
+    return {"proposal": proposal, "status": "adopt", "evidence": ev}
 
 
 def learn_news(news_rows, market_rows, today):
@@ -1608,6 +1720,40 @@ def run_learners(active, verdict_rows, stb_rows, news_rows, market_rows,
         for gid in sorted(before_ids - after_ids):
             changes.append("Guard retired: %s no longer loses reliably." % gid)
 
+    # 6b. Lessons from the graded record: an input that keeps leading bad
+    #     bullish calls.
+    try:
+        res = learn_lead_guards(vr, today, new.get("lead_guards") or [])
+        report["lessons"] = {"status": res["status"], "evidence": res["evidence"]}
+        if res["status"] == "adopt":
+            before_c = {g["component"] for g in new.get("lead_guards") or []}
+            new["lead_guards"] = sanitize({"lead_guards": res["proposal"]})["lead_guards"]
+            after_c = {g["component"] for g in new["lead_guards"]}
+            for c in sorted(after_c - before_c):
+                changes.append("New lesson: bullish calls led by the %s read have graded bad more "
+                               "often than good; they are stepped down one notch." % c)
+            for c in sorted(before_c - after_c):
+                changes.append("Lesson retired: calls led by the %s read no longer grade bad." % c)
+    except Exception:
+        report["lessons"] = {"status": "insufficient", "evidence": {}}
+
+    # 6c. Daily Summary breadth → market stance caution.
+    try:
+        res = learn_session(mr, bench, today)
+        report["session"] = {"status": res["status"], "evidence": res["evidence"]}
+        if res["status"] == "adopt":
+            before_b = new.get("breadth_caution")
+            new["breadth_caution"] = sanitize({"breadth_caution": res["proposal"]})["breadth_caution"]
+            after_b = new["breadth_caution"]
+            if after_b and (not before_b or before_b.get("bucket") != after_b["bucket"]):
+                changes.append("Market caution on: sessions with a %s have been followed by a weaker "
+                               "index (%+.1f%% over three days, %d sessions)." % (
+                                   after_b["bucket"], after_b["avg"], after_b["n"]))
+            elif before_b and not after_b:
+                changes.append("Market caution off: the latest session's breadth carries no warning.")
+    except Exception:
+        report["session"] = {"status": "insufficient", "evidence": {}}
+
     # 7. News
     res = learn_news(nr, mr, today)
     report["news"] = {"status": res["status"], "evidence": res["evidence"]}
@@ -1938,7 +2084,7 @@ def state_report():
                    "status_text": _STATUS_TEXT.get((rep.get(name) or {}).get("status", "insufficient")),
                    "evidence": (rep.get(name) or {}).get("evidence")}
             for name in ("weights", "calibration", "threshold", "timing_promotion",
-                         "ticker_memory", "guards", "news", "market", "stb",
+                         "ticker_memory", "guards", "lessons", "session", "news", "market", "stb",
                          "signal_trust", "exits", "meta", "regime_weights", "challenger")}
         ch = (params.get("meta") or {}).get("challenger")
         out["challenger"] = ({"since": ch.get("since"), "promoted": ch.get("promoted"),

@@ -50,12 +50,17 @@ _VERDICT_COLS = (
 _STB_COLS = (
     ("exit_result", "TEXT"), ("exit_days", "INTEGER"), ("exit_return", "REAL"),
     ("mfe", "REAL"), ("mae", "REAL"), ("vol", "REAL"))
+# The Daily Summary's session breadth, kept on the day's market row.
+_MARKET_COLS = (
+    ("adv_pct", "REAL"), ("breadth_n", "INTEGER"), ("avg_change", "REAL"),
+    ("breadth_mood", "TEXT"), ("breadth_final", "INTEGER"))
 _MIGRATE_LOCK = threading.Lock()
 
 
 def _missing_cols(conn):
     out = []
-    for table, cols in (("verdict_ledger", _VERDICT_COLS), ("stb_pick_ledger", _STB_COLS)):
+    for table, cols in (("verdict_ledger", _VERDICT_COLS), ("stb_pick_ledger", _STB_COLS),
+                        ("market_ledger", _MARKET_COLS)):
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         out += [(table, c, t) for c, t in cols if c not in have]
     return out
@@ -380,6 +385,65 @@ def record_market(news_sentiment=None, geo=None, tariff=None, events=None, date=
                  t_dir if isinstance(t_dir, str) else None,
                  _num(events.get("market_adjustment")),
                  json.dumps(sorted(set(classes)))))
+            if cur.rowcount > 0:
+                return True
+            # The day's row may already exist because the session breadth was
+            # logged first. Fill the market read into it once; a read that is
+            # already there is never rewritten.
+            cur = conn.execute(
+                """UPDATE market_ledger SET market_score=?, geo_level=?, geo_score=?,
+                   tariff_direction=?, event_adj=?, event_classes=?
+                   WHERE ticker='SPY' AND date=? AND market_score IS NULL AND geo_level IS NULL""",
+                (market, level, _num(geo.get("risk_score")),
+                 t_dir if isinstance(t_dir, str) else None,
+                 _num(events.get("market_adjustment")),
+                 json.dumps(sorted(set(classes))), day))
+            return cur.rowcount > 0
+    except Exception:
+        return False
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+
+
+def record_session(overview, trading_date, final=False, today=None):
+    """The Daily Summary's breadth for one session, on that day's market row.
+
+    overview: the page's market_overview (total_stocks, advancing, declining,
+    avg_change_pct, mood). A read taken after the close is final and is never
+    replaced; a read taken during the session is replaced by any later one.
+    Anything that does not look like a real, recent weekday session is refused.
+    Returns True when the row was written or updated."""
+    try:
+        ov = overview if isinstance(overview, dict) else {}
+        total, adv, dec = _num(ov.get("total_stocks")), _num(ov.get("advancing")), _num(ov.get("declining"))
+        if total is None or adv is None or dec is None:
+            return False
+        if total < 20 or adv < 0 or dec < 0 or adv + dec > total or adv + dec < 0.5 * total:
+            return False
+        day = str(trading_date or "")[:10]
+        d = datetime.strptime(day, "%Y-%m-%d")
+        now = datetime.strptime(today, "%Y-%m-%d") if today else datetime.utcnow()
+        if d.weekday() >= 5 or d.date() > now.date() or (now.date() - d.date()).days > 4:
+            return False
+        mood = ov.get("mood") if isinstance(ov.get("mood"), str) else None
+        vals = (round(adv / total * 100.0, 2), int(total), _num(ov.get("avg_change_pct")),
+                mood[:40] if mood else None, 1 if final else 0)
+    except Exception:
+        return False
+    conn = None
+    try:
+        conn = _conn()
+        with conn:
+            conn.execute("INSERT OR IGNORE INTO market_ledger (ticker, date) VALUES ('SPY', ?)", (day,))
+            cur = conn.execute(
+                """UPDATE market_ledger SET adv_pct=?, breadth_n=?, avg_change=?,
+                   breadth_mood=?, breadth_final=?
+                   WHERE ticker='SPY' AND date=? AND COALESCE(breadth_final, 0) = 0""",
+                (*vals, day))
             return cur.rowcount > 0
     except Exception:
         return False

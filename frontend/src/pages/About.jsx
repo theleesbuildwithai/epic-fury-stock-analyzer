@@ -20,7 +20,7 @@ const SHIPPED_FACTS = [
   ['2', 'independent price sources'],
   ['6', 'quote fallback layers'],
   ['7d', 'earnings blackout window'],
-  ['16', 'test suites gate every deploy'],
+  ['19', 'test suites gate every deploy'],
   ['1', 'verdict per page — never two'],
 ]
 
@@ -356,6 +356,7 @@ const LEARN_AREAS = [
     'How high the bar for a bullish call should be',
     'Names it has repeatedly misjudged, stepped one notch toward Hold',
     'Conditions under which its bullish reads have reliably lost',
+    'Which input led the calls that graded bad: bullish calls led by that input are stepped one notch down until its record recovers',
     'Whether the market calls for a different mix: calm, mixed and stressed tapes each keep their own record',
     'How often calls that looked like this one were right, which sets how much conviction it states',
   ]],
@@ -372,9 +373,16 @@ const LEARN_AREAS = [
     'How far a stop and a target should sit for a quiet, an average and a volatile stock',
     'Every pick shares the Analyze verdict, so what Analyze learns applies here the same day',
   ]],
+  ['Daily Summary', [
+    'Each session\u2019s breadth is logged at the close: broad advance, mixed or broad decline',
+    'What the index did over the next one and three days after sessions that looked the same',
+    'When a breadth pattern has reliably come before a weaker index, the market stance carries a caution until the next session',
+    'Nothing is acted on until at least twenty similar sessions are on record',
+  ]],
 ]
 
 const LEARN_RULES = [
+  ['Good and bad are written down', 'A call is good or bad only when the stock beats or lags the index by more than a band sized to its own volatility. Inside the band it is neutral. Every miss is logged with the input that misled.'],
   ['Measured against the index', 'A falling market is not mistaken for bad stock calls, nor a rising one for skill.'],
   ['No evidence, no change', 'Every setting starts at its hand-set value and moves only as far as the scored record supports.'],
   ['Proof before adoption', 'Train on the past, skip a full horizon, test on what came after. Fail the test, keep the old setting.'],
@@ -416,7 +424,7 @@ function LearningLoopGraphic() {
 
 function LearningAreasGraphic() {
   return (
-    <div className="mt-4 grid grid-cols-1 lg:grid-cols-3 gap-3">
+    <div className="mt-4 grid grid-cols-1 lg:grid-cols-2 gap-3">
       {LEARN_AREAS.map(([area, items]) => (
         <div key={area} className="bg-neutral-950/60 border border-neutral-800/60 rounded-lg p-4">
           <div className="text-[10px] font-mono uppercase tracking-wider text-neutral-500 mb-2">{area} learns</div>

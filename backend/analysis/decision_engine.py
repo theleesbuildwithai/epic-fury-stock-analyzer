@@ -443,6 +443,10 @@ def _learned_view(learned):
         "promotion": L.get("timing_promotion") is not False,
         "memory": mem if isinstance(mem, dict) else {},
         "guards": guards if isinstance(guards, list) else [],
+        "lead_guards": [g.get("component") for g in (L.get("lead_guards") or [])
+                        if isinstance(g, dict) and g.get("component") in base]
+                       if isinstance(L.get("lead_guards"), list) else [],
+        "breadth_caution": L.get("breadth_caution") if isinstance(L.get("breadth_caution"), dict) else None,
         "blend": L.get("news_blend") if isinstance(L.get("news_blend"), dict) else None,
         "geo_scores": L.get("geo_scores") if isinstance(L.get("geo_scores"), dict) else None,
         "event_gain": _clamp(gain if gain is not None else 1.0, 0.5, 1.5),
@@ -651,6 +655,23 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
         learned_notes.append(f"guard {g.get('id')}")
         break
 
+    # 6b. Lessons from the graded record — when bullish calls led by one input
+    #     have graded bad more often than good, a bullish call led by that
+    #     input is stepped one notch down. At most one learned step from 6/6b.
+    if action in _NOTCH_DOWN and not any(n.startswith("guard ") for n in learned_notes):
+        _lead, _push = None, 0.5
+        for _c, _w in (("technical", _W_TECHNICAL), ("forecast", _W_FORECAST), ("news", _W_NEWS),
+                       ("macro_geo", _W_MACRO), ("fundamental", _W_FUNDAMENTAL)):
+            _v = _num(_comp_now.get(_c))
+            if _v is not None and (_v - 50.0) * _w > _push:
+                _lead, _push = _c, (_v - 50.0) * _w
+        if _lead and _lead in LV["lead_guards"]:
+            action = _NOTCH_DOWN[action]
+            guards.append(
+                f"Lesson from the record: bullish calls led by the {_lead.replace('_', ' ')} read "
+                f"have graded bad more often than good — stepped down to {action}")
+            learned_notes.append(f"lesson {_lead}")
+
     # 7. Repeat-miss memory — a name the system has kept getting wrong in the
     #    same direction is stepped one notch toward HOLD.
     _mem = LV["memory"].get(str(ticker or "").upper()) if ticker else None
@@ -834,6 +855,22 @@ def market_decision(market_sentiment=None, geo=None, tariff=None, events=None,
         ev_notes = _dict(events).get("notes")
         if isinstance(ev_notes, list) and ev_notes and isinstance(ev_notes[0], str):
             notes.append(ev_notes[0][:90])
+
+    # Daily Summary breadth: the latest closed session's breadth has, on the
+    # system's own log, been followed by a weaker index. Caution only — this
+    # can lower the stance, never raise it — and it expires after four days.
+    bc = LV["breadth_caution"]
+    if bc:
+        try:
+            from datetime import datetime as _dt_bc
+            _age = (_dt_bc.utcnow().date() - _dt_bc.strptime(str(bc.get("date"))[:10], "%Y-%m-%d").date()).days
+            _avg = _num(bc.get("avg"))
+            if 0 <= _age <= 4 and _avg is not None and _avg < 0 and isinstance(bc.get("bucket"), str):
+                pts -= 5
+                notes.append(f"Breadth caution: a {bc['bucket'][:20]} has been followed by a weaker index "
+                             f"({_avg:+.1f}% over three days)")
+        except (TypeError, ValueError):
+            pass
 
     label = ms.get("label")
     if isinstance(label, str) and label:
