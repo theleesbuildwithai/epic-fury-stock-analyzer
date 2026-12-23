@@ -4864,6 +4864,13 @@ _analyze_locks = {}
 _analyze_locks_guard = threading.Lock()
 
 
+def _utc_clock():
+    """The one clock the weekday / end-of-day guards read. A seam, so the
+    tests behave the same at 23:55 UTC on a Saturday as at noon on a Tuesday."""
+    from datetime import datetime as _dt_uc
+    return _dt_uc.utcnow()
+
+
 def _analyze_day() -> str:
     from datetime import datetime as _dt_ad
     return _dt_ad.utcnow().strftime("%Y-%m-%d")
@@ -5018,7 +5025,7 @@ def _analyze_store(ticker: str, period: str, report: dict, auto: bool = False,
             from datetime import datetime as _dt_as
             # Unattended fills on a weekend would log the Friday close three
             # times over; a person opening the page still records.
-            if not (auto and _dt_as.utcnow().weekday() >= 5):
+            if not (auto and _utc_clock().weekday() >= 5):
                 wrote = bool(record_verdict(
                     ticker, report.get("decision"),
                     forecast=report.get("forecast"),
@@ -6323,7 +6330,7 @@ def _shadow_pass(limit: int = 200) -> dict:
         for t in _evidence_universe()[:limit]:
             # Never run into the next UTC day: a verdict written after midnight
             # would be dated tomorrow on today's close.
-            _now_sp = datetime.utcnow()
+            _now_sp = _utc_clock()
             if _analyze_day() != day0 or (_now_sp.hour == 23 and _now_sp.minute >= 50):
                 _shadow_state["last_error"] = "stopped: end of day"
                 break
@@ -9323,7 +9330,7 @@ def _stb_ledger_sync(picks, records):
     per ticker per day (first call of the day stands). Weekdays only."""
     try:
         from datetime import datetime as _dt_ls
-        if _dt_ls.utcnow().weekday() >= 5:
+        if _utc_clock().weekday() >= 5:
             return 0
         day = _analyze_day()
         from predictions.verdict_ledger import record_stb_pick

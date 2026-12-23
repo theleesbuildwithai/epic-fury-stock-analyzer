@@ -171,6 +171,11 @@ check("a failing learner never takes the list down", len(out4.get("long_picks") 
       and all(p["stop_loss"] for p in out4["long_picks"]), out4.get("reason"))
 main._learned_params_safe = lambda: None
 
+# Pin the guard clock to a weekday afternoon: these checks must not depend on
+# when the suite happens to run (weekend fills and the last ten minutes of the
+# UTC day are deliberately refused by the engine).
+main._utc_clock = lambda: datetime(2026, 12, 16, 15, 0)
+
 # ── 3. What an Analyze view records ──────────────────────────────────────────
 print("[3] ledger wiring")
 r_usr = main.analyze_stock(Req(), "USR")
@@ -241,6 +246,17 @@ res = main._shadow_pass()
 main._analyze_day = _real_day
 check("the pass stops when the UTC day rolls over, writing nothing for tomorrow",
       CALLS == [] and res["recorded"] == 0 and "end of day" in res["last_error"], (CALLS, res))
+main._utc_clock = lambda: datetime(2026, 12, 16, 23, 55)
+main._evidence_universe = lambda: ["LATEA", "LATEB"]
+CALLS.clear()
+res = main._shadow_pass()
+check("the pass refuses to start work in the last ten minutes of the UTC day",
+      CALLS == [] and res["recorded"] == 0 and "end of day" in res["last_error"], (CALLS, res))
+main._utc_clock = lambda: datetime(2026, 12, 19, 15, 0)   # a Saturday
+main._analyze_compute("WKND", main._ANALYZE_CANONICAL_PERIOD, auto=True)
+check("an unattended weekend fill is not ledgered",
+      not any(r["ticker"] == "WKND" for r in vl.ledger_rows("verdict")))
+main._utc_clock = lambda: datetime(2026, 12, 16, 15, 0)
 check("universe includes the replay list", len(rp.UNIVERSE) >= 100 and "SPY" in rp.UNIVERSE)
 
 # ── 5. Replay build ──────────────────────────────────────────────────────────

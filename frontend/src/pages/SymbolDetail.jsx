@@ -168,7 +168,7 @@ function PickSummaryCard({ pick, side }) {
           <div className="text-lg font-bold text-white font-mono">
             {pick.reward_risk_ratio != null ? pick.reward_risk_ratio.toFixed(2) + 'x' : '—'}
           </div>
-          <div className="text-[10px] text-neutral-500">2.0x minimum</div>
+          <div className="text-[10px] text-neutral-500">volatility-sized · 1.25x floor</div>
         </div>
       </div>
 
@@ -345,8 +345,8 @@ function WhyToBuyPanel({ pick }) {
             note={mom == null ? 'not available' : mom >= 20 ? 'strong sustained uptrend' : mom > 0 ? 'positive trend' : 'downtrend'} />
           <MetricRow label="60d volatility" value={num1(vol, '%')} tone={vol == null ? 'neutral' : vol <= 25 ? 'good' : 'neutral'}
             note={vol == null ? 'not available' : vol <= 25 ? 'stable — lower drawdown risk' : vol <= 50 ? 'moderate volatility' : 'high volatility'} />
-          <MetricRow label="Reward / risk" value={rr == null ? '—' : num2(rr, 'x')} tone={rr == null ? 'neutral' : rr >= 2 ? 'good' : 'neutral'}
-            note={rr == null ? 'not available' : rr >= 2 ? 'meets 2x minimum' : 'below 2x target'} />
+          <MetricRow label="Reward / risk" value={rr == null ? '—' : num2(rr, 'x')} tone={rr == null ? 'neutral' : rr >= 1.5 ? 'good' : 'neutral'}
+            note={rr == null ? 'not available' : rr >= 1.5 ? 'target 1.5x the stop or better' : 'target sized to what the stock can reach'} />
         </Group>
       </div>
     </div>
