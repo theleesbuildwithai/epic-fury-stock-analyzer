@@ -490,12 +490,30 @@ def backup_to_s3():
         return False
 
 
+def _local_rows(path):
+    """Replayed rows in the local store; 0 when it is missing or unreadable."""
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return 0
+        c = sqlite3.connect(path, timeout=30)
+        try:
+            return int(c.execute("SELECT COUNT(*) FROM replay_rows").fetchone()[0])
+        finally:
+            c.close()
+    except Exception:
+        return 0
+
+
 def restore_from_s3():
-    """Fetch the stored replay file when none exists locally. A file that does
-    not open as a healthy replay database is discarded."""
+    """Fetch the stored replay file when the local store holds no replayed
+    rows. A file that does not open as a healthy replay database is discarded.
+
+    "Holds no rows", not "does not exist": any status read creates an empty
+    local database, and that empty file used to block the restore after every
+    restart."""
     try:
         path = db_path()
-        if os.path.exists(path) and os.path.getsize(path) > 0:
+        if _local_rows(path) > 0:
             return False
         from predictions import db_persistence as dbp
         s3 = dbp._get_s3()
@@ -515,7 +533,16 @@ def restore_from_s3():
         if not ok:
             os.remove(tmp)
             return False
-        os.replace(tmp, path)
+        with _lock:
+            if _local_rows(path) > 0:      # a build got there first: keep it
+                os.remove(tmp)
+                return False
+            for ext in ("-wal", "-shm", "-journal"):
+                try:
+                    os.remove(path + ext)
+                except OSError:
+                    pass
+            os.replace(tmp, path)
         return True
     except Exception:
         try:

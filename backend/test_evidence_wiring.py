@@ -313,6 +313,39 @@ md.get_historical_data = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boo
 res4 = main._replay_build()
 check("a failing data source never escapes the build", res4["running"] is False and res4["built"] == 0, res4)
 
+# Restore after a restart: an empty local store (created by any status read)
+# must not block it; a store that already holds rows must never be replaced.
+import shutil, sqlite3 as _sq
+
+
+class _FakeS3:
+    def __init__(self, src):
+        self.src = src
+
+    def download_file(self, bucket, key, dest):
+        shutil.copyfile(self.src, dest)
+
+
+_rows_before = rp.status()["rows"]
+_snap = rp.db_path() + ".s3copy"
+shutil.copyfile(rp.db_path(), _snap)
+_real_s3 = dp._get_s3
+dp._get_s3 = lambda: _FakeS3(_snap)
+check("a store that already holds rows is never replaced by the backup", rp.restore_from_s3() is False)
+os.remove(rp.db_path())
+rp.status()                                   # the read that creates an empty file
+check("the status read left an empty local store", os.path.exists(rp.db_path()) and rp.status()["rows"] == 0)
+check("an empty local store is restored from the backup",
+      rp.restore_from_s3() is True and rp.status()["rows"] == _rows_before and _rows_before > 100,
+      (rp.status(), _rows_before))
+os.remove(rp.db_path())
+with open(_snap, "wb") as _fh:
+    _fh.write(b"not a database")
+check("a corrupt backup is discarded, never installed",
+      rp.restore_from_s3() is False and rp.status()["rows"] == 0 and not os.path.exists(rp.db_path() + ".dl"))
+dp._get_s3 = _real_s3
+os.remove(_snap)
+
 # ── 6. Status endpoints ──────────────────────────────────────────────────────
 print("[6] status")
 def body(resp):
