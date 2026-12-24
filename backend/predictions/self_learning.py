@@ -74,6 +74,7 @@ PRIOR = {
     "ticker_memory": {},
     "guards": [],
     "lead_guards": [],          # inputs whose bullish calls keep grading bad
+    "ctx_guards": [],           # regimes / volatility buckets where they do
     "breadth_caution": None,    # latest session's breadth has preceded a weaker index
     "news_blend": {"stock": 0.55, "market": 0.25, "sector": 0.20},
     "source_trust": {},
@@ -409,6 +410,16 @@ def sanitize(params):
                              "good": int(_num(g.get("good")) or 0),
                              "bad": int(_num(g.get("bad")) or 0)})
     out["lead_guards"] = lead
+    ctx, seen_c = [], set()
+    if isinstance(p.get("ctx_guards"), list):
+        for g in p["ctx_guards"][:40]:
+            cid = g.get("id") if isinstance(g, dict) else None
+            if isinstance(cid, str) and cid in CONTEXTS and cid not in seen_c:
+                seen_c.add(cid)
+                ctx.append({"id": cid, "n": int(_num(g.get("n")) or 0),
+                            "good": int(_num(g.get("good")) or 0),
+                            "bad": int(_num(g.get("bad")) or 0)})
+    out["ctx_guards"] = ctx
     bc = p.get("breadth_caution")
     out["breadth_caution"] = None
     if isinstance(bc, dict) and bc.get("bucket") in _BREADTH_BUCKETS and isinstance(bc.get("date"), str):
@@ -825,53 +836,207 @@ def learn_guards(rows, today, current):
             "evidence": {"candidates_tested": tested, "bullish_rows": len(bull)}}
 
 
+def _ctx_words(cid):
+    kind, _, val = str(cid).partition(":")
+    if kind == "regime":
+        return {"RISK_ON": "a calm, rising market", "NEUTRAL": "a mixed market",
+                "RISK_OFF": "a stressed market"}.get(val, val)
+    return {"low": "quiet (low-volatility) stocks", "mid": "average-volatility stocks",
+            "high": "volatile stocks"}.get(val, val)
+
+
 _BREADTH_BUCKETS = ("broad advance", "mixed", "broad decline")
 LEAD_MIN_INDEPENDENT = 12      # separate stock-weeks before an input can be judged
-LEAD_ADOPT, LEAD_RETIRE = 45.0, 50.0   # upper bound of the good rate, percent
+LEAD_ADOPT, LEAD_RETIRE = 40.0, 50.0   # upper bound of the good rate, percent
 SESSION_MIN = 20
 
 
-def learn_lead_guards(rows, today, current):
-    """Lessons from the scorecard. Every graded bullish verdict names the
-    input that argued hardest for it. When the calls led by one input have
-    graded bad more often than good — beyond what chance allows, on separate
-    stock-weeks, and still true in the later half of the record — bullish calls
-    led by that input are stepped one notch toward Hold.
+LESSON_WINDOW_DAYS = 270       # a mistake older than this no longer counts
+LEAD_SIZE_MEAN, LEAD_SIZE_T, LEAD_SIZE_T_KEEP = -2.0, -2.8, -1.5
+CONTEXTS = tuple(["regime:%s" % r for r in REGIMES] + ["vol:%s" % b for b in ("low", "mid", "high")])
+CTX_KEEP_P = 0.25              # a live context lesson is kept on weaker evidence
+CTX_FDR_Q = 0.05               # false-discovery rate allowed across the six contexts
 
-    Recomputed from scratch each cycle: a lesson clears itself as soon as the
-    record stops supporting it."""
+
+def vol_bucket(vol):
+    """low / mid / high, on the same edges the stop and target engine uses."""
+    v = _num(vol)
+    if v is None or v <= 0:
+        return None
+    return "low" if v < 22.0 else ("mid" if v < 35.0 else "high")
+
+
+def row_contexts(row):
+    """The contexts a verdict was made in, as CONTEXTS ids."""
+    out = []
+    if row.get("regime") in REGIMES:
+        out.append("regime:%s" % row["regime"])
+    b = vol_bucket(row.get("vol"))
+    if b:
+        out.append("vol:%s" % b)
+    return out
+
+
+_STEP_DOWN_NOTES = ("guard ", "lesson ", "context ")
+
+
+def stepped_down(row):
+    """True when a learned correction stepped this verdict down from a bullish
+    call (the ledger records which corrections changed each verdict)."""
+    notes = row.get("applied") if isinstance(row.get("applied"), list) else []
+    return any(isinstance(n, str) and (n.startswith(_STEP_DOWN_NOTES) or n == "repeat-miss memory")
+               for n in notes)
+
+
+def _bullish_graded(rows, today):
+    """Every bullish call the system made — and every one it WOULD have made
+    had a learned correction not stepped it down — graded as a bullish call.
+
+    A call a lesson has already stepped down to Hold therefore keeps being
+    graded as the bullish call it would have been, so a lesson goes on
+    collecting evidence about itself and can retire. Selecting only on the
+    action shown would censor exactly the calls a lesson changed, and the
+    lesson would never see proof that it is no longer needed. Calls removed by
+    a safety rule (earnings gate, entry-timing cap) were never bullish calls
+    and are not counted."""
+    from predictions import scorecard as sc
+    out = []
+    for r in rows or []:
+        if not isinstance(r, dict) or not r.get("date"):
+            continue
+        if _age_days(str(r["date"])[:10], today) > LESSON_WINDOW_DAYS:
+            continue
+        if str(r.get("action") or "").upper() not in sc.BULL and not stepped_down(r):
+            continue
+        g = sc.grade_verdict(dict(r, action="BUY"))
+        if g.get("final") and g["grade"] in ("GOOD", "BAD", "NEUTRAL"):
+            out.append((r, g))
+    out.sort(key=lambda x: str(x[0].get("date")))
+    return out
+
+
+def _cluster_stats(items):
+    """items: [(row, grade)]. Counts over decided calls, and the mean result
+    and its t-statistic over independent clusters (one per stock per week)."""
+    good = sum(1 for _, g in items if g["grade"] == "GOOD")
+    bad = sum(1 for _, g in items if g["grade"] == "BAD")
+    clusters = {}
+    for r, g in items:
+        if g.get("excess") is not None:
+            clusters.setdefault((r.get("ticker"), _week(r.get("date"))), []).append(g["excess"])
+    means = [sum(v) / len(v) for v in clusters.values()]
+    n = len(means)
+    mean = sum(means) / n if n else None
+    t = None
+    if n >= 3:
+        var = sum((m - mean) ** 2 for m in means) / (n - 1)
+        if var > 0:
+            t = mean / math.sqrt(var / n)
+    dec_clusters = {(r.get("ticker"), _week(r.get("date"))) for r, g in items if g["grade"] in ("GOOD", "BAD")}
+    return {"good": good, "bad": bad, "decided": good + bad,
+            "independent": min(good + bad, len(dec_clusters)), "clusters": n,
+            "mean": mean, "t": t}
+
+
+def _late_bad(items):
+    """The later half of the record still shows the problem."""
+    dec = [g["grade"] for _, g in items if g["grade"] in ("GOOD", "BAD")]
+    late = dec[len(dec) // 2:]
+    late_ex = [g["excess"] for _, g in items[len(items) // 2:] if g.get("excess") is not None]
+    rate_ok = len(late) >= 4 and late.count("BAD") > late.count("GOOD")
+    size_ok = len(late_ex) >= 4 and sum(late_ex) / len(late_ex) < 0
+    return rate_ok, size_ok
+
+
+def learn_lead_guards(rows, today, current):
+    """Lessons from the scorecard. Every graded bullish read names the input
+    that argued hardest for it. Bullish calls led by one input are stepped one
+    notch toward Hold when the calls it led have either
+
+      - graded bad more often than good, beyond what chance allows, or
+      - lost to the index by a wide margin on average (a few large misses
+        count for more than many small wins),
+
+    on separate stock-weeks, and still in the later half of the record.
+
+    Recomputed from scratch each cycle from the last nine months. Calls the
+    lesson itself stepped down are still graded as the bullish calls they
+    would have been, so a lesson keeps testing itself and clears as soon as
+    the record stops supporting it."""
     from predictions import scorecard as sc
     active = {g["component"] for g in current or [] if isinstance(g, dict)}
     by = {}
-    for r in rows:
-        if str(r.get("action") or "").upper() not in sc.BULL:
-            continue
-        g = sc.grade_verdict(r)
-        if not g.get("final") or g["grade"] not in ("GOOD", "BAD"):
-            continue
-        a = sc.attribute(r, g)
-        if not a:
-            continue
-        by.setdefault(a["component"], []).append((r, g["grade"]))
+    for r, g in _bullish_graded(rows, today):
+        a = sc.attribute(dict(r, action="BUY"), g)
+        if a:
+            by.setdefault(a["component"], []).append((r, g))
     out, ev = [], {}
     for comp, items in by.items():
-        items.sort(key=lambda x: str(x[0].get("date")))
-        good = sum(1 for _, gr in items if gr == "GOOD")
-        bad = len(items) - good
-        clusters = {(r.get("ticker"), _week(r.get("date"))) for r, _ in items}
-        n_ind = min(len(items), len(clusters))
-        rate = good / float(len(items))
-        _lo, hi = sc.wilson(round(rate * n_ind), n_ind)
-        late = items[len(items) // 2:]
-        late_bad = sum(1 for _, gr in late if gr == "BAD")
-        late_ok = len(late) >= 4 and late_bad > len(late) - late_bad
-        ev[comp] = {"good": good, "bad": bad, "independent": n_ind, "upper_good_rate": hi}
-        if n_ind < LEAD_MIN_INDEPENDENT or hi is None:
+        st = _cluster_stats(items)
+        hi = None
+        if st["decided"]:
+            _lo, hi = sc.wilson(round(st["good"] / float(st["decided"]) * st["independent"]), st["independent"])
+        rate_late, size_late = _late_bad(items)
+        ev[comp] = {"good": st["good"], "bad": st["bad"], "independent": st["independent"],
+                    "upper_good_rate": hi,
+                    "avg_excess": round(st["mean"], 2) if st["mean"] is not None else None,
+                    "t": round(st["t"], 2) if st["t"] is not None else None}
+        why = None
+        if st["independent"] >= LEAD_MIN_INDEPENDENT and hi is not None:
+            if hi < (LEAD_RETIRE if comp in active else LEAD_ADOPT) and rate_late:
+                why = "rate"
+        if why is None and st["clusters"] >= LEAD_MIN_INDEPENDENT and st["t"] is not None:
+            t_bar = LEAD_SIZE_T_KEEP if comp in active else LEAD_SIZE_T
+            if st["mean"] <= LEAD_SIZE_MEAN and st["t"] <= t_bar and size_late:
+                why = "size"
+        if why:
+            ev[comp]["why"] = why
+            out.append({"component": comp, "n": max(st["independent"], st["clusters"]),
+                        "good": st["good"], "bad": st["bad"]})
+    tested = any(max(v["independent"], 0) >= LEAD_MIN_INDEPENDENT for v in ev.values())
+    return {"proposal": out, "status": "adopt" if (tested or active) else "insufficient",
+            "evidence": ev}
+
+
+def learn_context_guards(rows, today, current):
+    """Where the mistakes concentrate. Bullish reads are split by the market
+    regime and by the stock's volatility bucket they were made in. A context
+    becomes a lesson when its bullish calls graded bad more often than good,
+    did worse than bullish calls made everywhere else, and still do in the
+    later half of the record. Six contexts are tested at once, so the bar is
+    set for that many tries (false-discovery control); a live lesson is kept
+    on weaker evidence so it does not flicker."""
+    active = {g["id"] for g in current or [] if isinstance(g, dict)}
+    graded = _bullish_graded(rows, today)
+    by = {}
+    for r, g in graded:
+        for cid in row_contexts(r):
+            by.setdefault(cid, []).append((r, g))
+    ev, pvals, cand = {}, {}, {}
+    for cid in CONTEXTS:
+        items = by.get(cid) or []
+        st = _cluster_stats(items)
+        rest = _cluster_stats([x for x in graded if cid not in row_contexts(x[0])])
+        ev[cid] = {"good": st["good"], "bad": st["bad"], "independent": st["independent"]}
+        n = st["independent"]
+        if n < LEAD_MIN_INDEPENDENT or not st["decided"]:
             continue
-        bar = LEAD_RETIRE if comp in active else LEAD_ADOPT     # hysteresis
-        if hi < bar and late_ok:
-            out.append({"component": comp, "n": n_ind, "good": good, "bad": bad})
-    tested = any(v["independent"] >= LEAD_MIN_INDEPENDENT for v in ev.values())
+        bad_rate = st["bad"] / float(st["decided"])
+        rest_rate = rest["bad"] / float(rest["decided"]) if rest["decided"] else 0.5
+        # One-sided test that the bad rate exceeds one half, on independent n.
+        z = (bad_rate * n - 0.5 * n - 0.5) / math.sqrt(0.25 * n)
+        p = 1.0 - _norm_cdf(z)
+        ev[cid].update(bad_rate=round(bad_rate * 100, 1), rest_bad_rate=round(rest_rate * 100, 1), p=round(p, 4))
+        rate_late, _ = _late_bad(items)
+        # Every tested context enters the multiple-testing correction, whether
+        # or not it looks bad: correcting only the ones that already look bad
+        # would let luck through.
+        pvals[cid] = p
+        if bad_rate > 0.5 and bad_rate > rest_rate and rate_late:
+            cand[cid] = {"id": cid, "n": n, "good": st["good"], "bad": st["bad"]}
+    keep = fdr_pass(pvals, q=CTX_FDR_Q) | {c for c in cand if c in active and pvals[c] <= CTX_KEEP_P}
+    out = [cand[c] for c in CONTEXTS if c in keep and c in cand]
+    tested = any(v.get("p") is not None for v in ev.values())
     return {"proposal": out, "status": "adopt" if (tested or active) else "insufficient",
             "evidence": ev}
 
@@ -1737,6 +1902,22 @@ def run_learners(active, verdict_rows, stb_rows, news_rows, market_rows,
     except Exception:
         report["lessons"] = {"status": "insufficient", "evidence": {}}
 
+    # 6b'. Where the mistakes concentrate: a regime or a volatility bucket.
+    try:
+        res = learn_context_guards(vr, today, new.get("ctx_guards") or [])
+        report["contexts"] = {"status": res["status"], "evidence": res["evidence"]}
+        if res["status"] == "adopt":
+            before_x = {g["id"] for g in new.get("ctx_guards") or []}
+            new["ctx_guards"] = sanitize({"ctx_guards": res["proposal"]})["ctx_guards"]
+            after_x = {g["id"] for g in new["ctx_guards"]}
+            for c in sorted(after_x - before_x):
+                changes.append("New lesson: bullish calls made in %s have graded bad more often than "
+                               "good; they are stepped down one notch." % _ctx_words(c))
+            for c in sorted(before_x - after_x):
+                changes.append("Lesson retired: bullish calls made in %s no longer grade bad." % _ctx_words(c))
+    except Exception:
+        report["contexts"] = {"status": "insufficient", "evidence": {}}
+
     # 6c. Daily Summary breadth → market stance caution.
     try:
         res = learn_session(mr, bench, today)
@@ -1965,6 +2146,12 @@ def _read_ledgers():
                             rec[jcol] = json.loads(rec[jcol] or "{}")
                         except (TypeError, ValueError):
                             rec[jcol] = {}
+                if "applied" in rec:
+                    try:
+                        v = json.loads(rec["applied"] or "[]")
+                        rec["applied"] = v if isinstance(v, list) else []
+                    except (TypeError, ValueError):
+                        rec["applied"] = []
                 out[name].append(rec)
     finally:
         try:
@@ -2084,7 +2271,7 @@ def state_report():
                    "status_text": _STATUS_TEXT.get((rep.get(name) or {}).get("status", "insufficient")),
                    "evidence": (rep.get(name) or {}).get("evidence")}
             for name in ("weights", "calibration", "threshold", "timing_promotion",
-                         "ticker_memory", "guards", "lessons", "session", "news", "market", "stb",
+                         "ticker_memory", "guards", "lessons", "contexts", "session", "news", "market", "stb",
                          "signal_trust", "exits", "meta", "regime_weights", "challenger")}
         ch = (params.get("meta") or {}).get("challenger")
         out["challenger"] = ({"since": ch.get("since"), "promoted": ch.get("promoted"),

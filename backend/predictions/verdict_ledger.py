@@ -46,7 +46,10 @@ _VERDICT_COLS = (
     # the stock's volatility, the confidence model's read and where the verdict
     # came from (a page view, the STB fill, or the unattended broad pass).
     ("signals", "TEXT"), ("regime", "TEXT"), ("vol", "REAL"),
-    ("meta_prob", "REAL"), ("source", "TEXT"))
+    ("meta_prob", "REAL"), ("source", "TEXT"),
+    # Which learned corrections changed this verdict (so each correction can
+    # itself be audited against what the stock then did).
+    ("applied", "TEXT"))
 _STB_COLS = (
     ("exit_result", "TEXT"), ("exit_days", "INTEGER"), ("exit_return", "REAL"),
     ("mfe", "REAL"), ("mae", "REAL"), ("vol", "REAL"))
@@ -249,8 +252,8 @@ def record_verdict(ticker, decision, forecast=None, price=None, date=None,
                    (ticker, date, action, stance, conviction, composite,
                     components, prob_up_30, price, prob_up_30_raw, learn_version,
                     prob_up_7_raw, base_action, timing_grade,
-                    signals, regime, vol, meta_prob, source)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    signals, regime, vol, meta_prob, source, applied)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     str(ticker).upper(), day, action,
                     decision.get("stance"),
@@ -268,6 +271,7 @@ def record_verdict(ticker, decision, forecast=None, price=None, date=None,
                     _num(decision.get("annual_vol_pct")),
                     _num(decision.get("meta_prob")),
                     source if source in _SOURCES else "user",
+                    _applied_json(decision),
                 ),
             )
             return cur.rowcount > 0
@@ -276,6 +280,16 @@ def record_verdict(ticker, decision, forecast=None, price=None, date=None,
             conn.close()
         except Exception:
             pass
+
+
+def _applied_json(decision):
+    """The learned corrections that changed a verdict, as a JSON list, or None."""
+    try:
+        notes = (decision.get("learning") or {}).get("applied")
+        notes = [str(n)[:60] for n in notes if isinstance(n, str)][:6] if isinstance(notes, list) else []
+        return json.dumps(notes) if notes else None
+    except Exception:
+        return None
 
 
 def _prob_up_30(forecast, raw=False, days=30):
@@ -859,6 +873,12 @@ def ledger_rows(table="verdict", limit=1000):
                         rec[jcol] = json.loads(rec[jcol] or "{}")
                     except (TypeError, ValueError):
                         rec[jcol] = {}
+            if "applied" in rec:
+                try:
+                    v = json.loads(rec["applied"] or "[]")
+                    rec["applied"] = v if isinstance(v, list) else []
+                except (TypeError, ValueError):
+                    rec["applied"] = []
             out.append(rec)
         return out
     except Exception:

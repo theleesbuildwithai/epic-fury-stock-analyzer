@@ -599,8 +599,43 @@ check("a record that has recovered in its later half is not a lesson",
 mixed = led_rows(TECH_LED, 14, 2) + led_rows(NEWS_LED, 14, 2, bad_from=99, start=datetime(2026, 3, 3))
 check("only the offending input is named",
       [g["component"] for g in sl.learn_lead_guards(mixed, TDY, [])["proposal"]] == ["technical"])
-check("bearish and hold calls are not part of this lesson",
-      sl.learn_lead_guards([dict(r, action="REDUCE") for r in led_rows(TECH_LED, 14, 2)], TDY, [])["status"] == "insufficient")
+check("bearish and plain Hold calls are not part of this lesson",
+      sl.learn_lead_guards([dict(r, action="REDUCE") for r in led_rows(TECH_LED, 14, 2)], TDY, [])["status"] == "insufficient"
+      and sl.learn_lead_guards([dict(r, action="HOLD") for r in led_rows(TECH_LED, 14, 2)], TDY, [])["status"] == "insufficient")
+check("a Hold produced by a safety rule (no learned correction) is not counted as a bullish call",
+      sl.learn_lead_guards([dict(r, action="HOLD", applied=["risk-off weights", "confidence model"])
+                            for r in led_rows(TECH_LED, 14, 2)], TDY, [])["status"] == "insufficient")
+check("a softened bearish call is not counted as a bullish call",
+      sl.learn_lead_guards([dict(r, action="HOLD", applied=["repeat-miss memory (bearish)"])
+                            for r in led_rows(TECH_LED, 14, 2)], TDY, [])["status"] == "insufficient")
+check("stepped_down reads the ledger note", sl.stepped_down({"applied": ["lesson technical"]})
+      and sl.stepped_down({"applied": ["x", "guard news<=45"]}) and sl.stepped_down({"applied": ["context vol:high"]})
+      and sl.stepped_down({"applied": ["repeat-miss memory"]}) and not sl.stepped_down({"applied": "junk"})
+      and not sl.stepped_down({}) and not sl.stepped_down({"applied": [None, 5, "repeat-miss memory (bearish)"]}))
+# No censoring: a call the lesson already stepped down to HOLD is still graded
+# as the bullish call it would have been, so the lesson keeps testing itself.
+stepped = [dict(r, action="HOLD", applied=["lesson technical"]) for r in led_rows(TECH_LED, 14, 2)]
+check("calls already stepped down to Hold still count as evidence for the lesson",
+      [g["component"] for g in sl.learn_lead_guards(stepped, TDY, [{"component": "technical"}])["proposal"]] == ["technical"])
+recovered = [dict(r, action="HOLD", applied=["lesson technical"]) for r in led_rows(TECH_LED, 14, 2, bad_from=99)]
+check("…and when those stepped-down calls start beating the index, the lesson retires",
+      sl.learn_lead_guards(recovered, TDY, [{"component": "technical"}])["proposal"] == [])
+old_rows = led_rows(TECH_LED, 14, 2, start=datetime(2025, 3, 3))
+check("mistakes older than nine months no longer count",
+      sl.learn_lead_guards(old_rows, TDY, [])["status"] == "insufficient")
+# Size of the miss: wins slightly outnumber losses, but the losses are large.
+size_rows = []
+for w in range(16):
+    for k in range(2):
+        ex = 3.6 if (w + k) % 5 else -30.0          # ~80% small wins, 20% large losses
+        if w % 2 == 0 and k == 0:
+            ex = -30.0
+        size_rows.append(V("BUY", ex, ticker="S%d_%d" % (w, k), components=TECH_LED,
+                           date=(datetime(2026, 3, 2) + timedelta(days=7 * w + k)).strftime("%Y-%m-%d")))
+rs = sl.learn_lead_guards(size_rows, TDY, [])
+check("a few large misses outweigh many small wins: lesson adopted on size",
+      [g["component"] for g in rs["proposal"]] == ["technical"] and rs["evidence"]["technical"]["why"] == "size"
+      and rs["evidence"]["technical"]["avg_excess"] < -2.0, rs["evidence"])
 check("no rows / junk rows → insufficient, no error",
       sl.learn_lead_guards([], TDY, [])["status"] == "insufficient"
       and sl.learn_lead_guards([{"action": "BUY"}, {"action": None, "date": "x"}], TDY, [])["proposal"] == [])
@@ -620,8 +655,66 @@ check("a borderline record does not start a lesson…", sl.learn_lead_guards(fou
 check("…but does keep a live one (no flip-flopping)",
       [g["component"] for g in sl.learn_lead_guards(found, TDY, [{"component": "technical"}])["proposal"]] == ["technical"])
 
+# Luck is not promoted: on records with no real effect the lesson almost never fires.
+rng = random.Random(7)
+fired = 0
+for trial in range(600):
+    mode = trial % 2
+    noise = []
+    for w in range(14 + trial % 9):
+        for k in range(1 + trial % 3):
+            ex = rng.choice([9.0, -9.0]) if mode else rng.gauss(0, 12)
+            noise.append(V("BUY", ex, ticker="N%d_%d_%d" % (trial, w, k), components=TECH_LED,
+                           date=(datetime(2026, 3, 2) + timedelta(days=7 * w + k)).strftime("%Y-%m-%d")))
+    fired += len(sl.learn_lead_guards(noise, "2026-11-01", [])["proposal"])
+check("on 600 records with no real effect the input lesson fires in under 1%", fired <= 5, fired)
+
+# context lessons
+def ctx_rows(regime, vol, n_weeks, bad_weeks, start=datetime(2026, 3, 2), tag="C"):
+    out = []
+    for w in range(n_weeks):
+        for k in range(2):
+            out.append(V("BUY", -9.0 if w < bad_weeks else 9.0, ticker="%s%d_%d" % (tag, w, k), components=TECH_LED,
+                         regime=regime, vol=vol, date=(start + timedelta(days=7 * w + k)).strftime("%Y-%m-%d")))
+    return out
+
+
+LATE = datetime(2026, 3, 2)
+bad_off = [dict(r) for r in ctx_rows("RISK_OFF", 28.0, 14, 0, tag="O")]
+for r in bad_off:
+    r.update(ex_30=-9.0, outcome_30=-9.0)
+good_on = ctx_rows("RISK_ON", 15.0, 14, 0, tag="N")
+rc = sl.learn_context_guards(bad_off + good_on, TDY, [])
+check("a market regime where bullish calls keep failing becomes a lesson",
+      [g["id"] for g in rc["proposal"]] == ["regime:RISK_OFF", "vol:mid"] and rc["status"] == "adopt", rc)
+check("the healthy context is not named", not any(g["id"] in ("regime:RISK_ON", "vol:low") for g in rc["proposal"]))
+all_bad = bad_off + [dict(r, ex_30=-9.0, outcome_30=-9.0) for r in good_on]
+check("when everything is bad everywhere, no context is singled out",
+      sl.learn_context_guards(all_bad, TDY, [])["proposal"] == [])
+check("thin evidence → nothing", sl.learn_context_guards(bad_off[:10] + good_on, TDY, [])["proposal"] == [])
+check("no context data → insufficient",
+      sl.learn_context_guards(led_rows(TECH_LED, 14, 2), TDY, [])["status"] == "insufficient")
+rng = random.Random(21)
+false_pos = 0
+for trial in range(200):
+    noise = []
+    for w in range(16):
+        for k in range(3):
+            noise.append(V("BUY", rng.choice([9.0, -9.0]), ticker="Z%d_%d_%d" % (trial, w, k), components=TECH_LED,
+                           regime=rng.choice(sl.REGIMES), vol=rng.choice([15.0, 28.0, 50.0]),
+                           date=(LATE + timedelta(days=7 * w + k)).strftime("%Y-%m-%d")))
+    false_pos += len(sl.learn_context_guards(noise, TDY, [])["proposal"])
+check("pure coin-flip records almost never produce a context lesson (200 trials x 6 contexts)", false_pos <= 6, false_pos)
+check("contexts of a row", sl.row_contexts({"regime": "RISK_OFF", "vol": 50}) == ["regime:RISK_OFF", "vol:high"]
+      and sl.row_contexts({"regime": "bogus", "vol": None}) == [] and sl.vol_bucket(21.9) == "low" and sl.vol_bucket(35) == "high")
+
 # sanitize
 S = sl.sanitize
+check("context lessons are validated", [g["id"] for g in S({"ctx_guards": [
+    {"id": "regime:RISK_OFF"}, {"id": "regime:RISK_OFF"}, {"id": "regime:BOGUS"}, {"id": 5}, "x", None, {"id": "vol:high"}]})
+    ["ctx_guards"]] == ["regime:RISK_OFF", "vol:high"] and S(sl.PRIOR)["ctx_guards"] == [])
+for junk in ("x", 5, {"a": 1}, [[1]], None):
+    check(f"junk context lessons {junk!r} → none", S({"ctx_guards": junk})["ctx_guards"] == [])
 check("baseline has no lessons and no caution", S(sl.PRIOR)["lead_guards"] == [] and S(sl.PRIOR)["breadth_caution"] is None
       and sl.is_prior(sl.PRIOR))
 check("lesson list is validated", [g["component"] for g in S({"lead_guards": [
@@ -647,6 +740,7 @@ def inputs(tech, prob, stock, geo="LOW"):
                 geo={"risk_level": geo}, price_check={"status": "VERIFIED"})
 
 
+ORDER_ = {"BUY": 4, "ACCUMULATE": 3, "HOLD": 2, "REDUCE": 1, "AVOID": 0}
 kw = inputs(6, 66, 0.6)
 TIM = {"ok": True, "grade": "BUY_NOW"}
 b0 = make_decision(**kw, timing=TIM)
@@ -663,6 +757,29 @@ d3 = make_decision(**kw, timing=TIM, learned=S({"lead_guards": [{"component": c}
 check("every input flagged: still one notch only", d3["action"] == "ACCUMULATE")
 check("the engine's leading input is the one the scorecard would blame",
       sc.attribute({"action": "BUY", "components": b0["components"]}, {"kind": "lagged the index"})["component"] == lead)
+# context lessons in the engine
+dc = make_decision(**kw, timing=TIM, regime="RISK_OFF", annual_vol_pct=50.0)
+dc0 = dc["action"]
+dc1 = make_decision(**kw, timing=TIM, regime="RISK_OFF", annual_vol_pct=50.0,
+                    learned=S({"ctx_guards": [{"id": "regime:RISK_OFF"}]}))
+check("a lesson on this market regime steps a bullish call down one notch",
+      dc0 in ("BUY", "ACCUMULATE") and ORDER_[dc1["action"]] == ORDER_[dc0] - 1
+      and any("made in a stressed market" in r for r in dc1["risks"])
+      and "context regime:RISK_OFF" in dc1["learning"]["applied"], (dc0, dc1["action"], dc1["risks"][:2]))
+dc2 = make_decision(**kw, timing=TIM, regime="RISK_OFF", annual_vol_pct=50.0,
+                    learned=S({"ctx_guards": [{"id": "vol:high"}]}))
+check("a lesson on volatile stocks does the same", ORDER_[dc2["action"]] == ORDER_[dc0] - 1
+      and "context vol:high" in dc2["learning"]["applied"])
+dc3 = make_decision(**kw, timing=TIM, regime="RISK_ON", annual_vol_pct=15.0,
+                    learned=S({"ctx_guards": [{"id": "regime:RISK_OFF"}, {"id": "vol:high"}]}))
+check("a call made in a different context is left alone",
+      dc3["action"] == make_decision(**kw, timing=TIM, regime="RISK_ON", annual_vol_pct=15.0)["action"])
+dc4 = make_decision(**kw, timing=TIM, regime="RISK_OFF", annual_vol_pct=50.0, learned=S(
+    {"ctx_guards": [{"id": c} for c in sl.CONTEXTS], "lead_guards": [{"component": c} for c in sc.COMPONENTS]}))
+check("input lesson and context lessons together: still one notch", ORDER_[dc4["action"]] == ORDER_[dc0] - 1, dc4["action"])
+check("no regime / volatility known: context lessons do nothing",
+      make_decision(**kw, timing=TIM, learned=S({"ctx_guards": [{"id": c} for c in sl.CONTEXTS]}))["action"] == "BUY")
+
 ORDER = {"BUY": 4, "ACCUMULATE": 3, "HOLD": 2, "REDUCE": 1, "AVOID": 0}
 rng = random.Random(5)
 worse = moved_bear = 0
@@ -671,9 +788,13 @@ for _ in range(3000):
     k_ = inputs(rng.uniform(-9, 9), rng.uniform(35, 85), rng.uniform(-1, 1), rng.choice(["LOW", "ELEVATED", "CRITICAL"]))
     tg = rng.choice([None, {"ok": True, "grade": rng.choice(["BUY_NOW", "ACCUMULATE", "WAIT", "AVOID"])}])
     L = S({"lead_guards": [{"component": c} for c in rng.sample(list(sc.COMPONENTS), rng.randint(0, 5))],
+           "ctx_guards": [{"id": c} for c in rng.sample(list(sl.CONTEXTS), rng.randint(0, 6))],
            "breadth_caution": {"bucket": "mixed", "date": "2026-12-17", "avg": -1.0}})
-    a0 = make_decision(**k_, timing=tg)["action"]
-    a1 = make_decision(**k_, timing=tg, learned=L)["action"]
+    rg_, av_ = rng.choice([None, "RISK_ON", "NEUTRAL", "RISK_OFF"]), rng.choice([None, 12.0, 28.0, 60.0])
+    a0 = make_decision(**k_, timing=tg, regime=rg_, annual_vol_pct=av_)["action"]
+    a1 = make_decision(**k_, timing=tg, regime=rg_, annual_vol_pct=av_, learned=L)["action"]
+    if ORDER[a0] - ORDER[a1] > 1:
+        worse += 1
     n_sweep += 1
     if ORDER[a1] > ORDER[a0]:
         worse += 1
@@ -737,6 +858,178 @@ new_p2, changes2, _ = sl.run_learners(new_p, led_rows(TECH_LED, 14, 2, bad_from=
 check("when the record recovers the lesson retires itself",
       new_p2["lead_guards"] == [] and any("Lesson retired" in c for c in changes2), changes2)
 json.dumps(new_p)
+
+# ── 12. Understanding mistakes: concentration and the audit of corrections ───
+print("[12] diagnosis")
+diag = []
+for w in range(10):
+    for k in range(2):
+        day = (datetime(2026, 6, 1) + timedelta(days=7 * w + k)).strftime("%Y-%m-%d")
+        diag.append(V("BUY", -9.0, ticker="D%d_%d" % (w, k), date=day, components=TECH_LED, regime="RISK_OFF",
+                      vol=55.0, timing_grade="BUY_NOW", conviction=72))
+        diag.append(V("BUY", 9.0, ticker="E%d_%d" % (w, k), date=day, components=NEWS_LED, regime="RISK_ON",
+                      vol=15.0, timing_grade="ACCUMULATE", conviction=45))
+dg = [(r, sc.grade_verdict(r)) for r in diag]
+conc = sc.concentration(dg)
+top = {(c["condition"], c["value"]): c for c in conc}
+check("mistakes are traced to the conditions they cluster in",
+      top[("Market", "stressed market")]["lift"] == 2.0 and top[("Market", "stressed market")]["bad_rate"] == 100.0
+      and top[("Volatility", "volatile stock")]["lift"] == 2.0 and top[("Led by", "Technical read")]["bad"] == 20
+      and top[("Conviction", "high conviction (60+)")]["lift"] == 2.0, conc[:4])
+check("healthy conditions show a lift of zero", top[("Market", "calm, rising market")]["lift"] == 0.0
+      and top[("Entry timing", "Accumulate")]["bad"] == 0)
+check("the worst conditions come first", conc[0]["lift"] >= conc[-1]["lift"] and conc[0]["lift"] == 2.0)
+check("conditions with under five calls are not reported",
+      sc.concentration(dg[:6]) == [] or all(c["calls"] >= 5 for c in sc.concentration(dg[:6])))
+check("no decided calls / junk → empty", sc.concentration([]) == []
+      and sc.concentration([({"ticker": "A"}, dict(sc.PENDING))]) == [])
+full = sc.build(diag, [], [], [], None)
+check("the scorecard carries the concentration table and the largest misses",
+      full["analyze"]["where_mistakes_concentrate"][0]["lift"] == 2.0
+      and len(full["analyze"]["largest_misses"]) == 5 and full["analyze"]["largest_misses"][0]["cause"] == "Technical read")
+big = [V("BUY", -30.0, ticker="BIG"), V("BUY", -9.0, ticker="MID"), V("HOLD", 40.0, ticker="RUN")]
+lm = sc._largest([(r, sc.grade_verdict(r)) for r in big])
+check("largest misses are ordered by size, whichever direction", [m["ticker"] for m in lm] == ["RUN", "BIG", "MID"])
+
+# Audit of the corrections themselves
+aud_rows = [
+    V("HOLD", -9.0, ticker="A1", applied=["lesson technical"]),            # stepped down, stock lagged: right
+    V("ACCUMULATE", -8.0, ticker="A2", applied=["lesson technical", "risk-off weights"]),
+    V("HOLD", 9.0, ticker="A3", applied=["lesson technical"]),             # stepped down, stock ran: cost a gain
+    V("HOLD", 0.2, ticker="A4", applied=["lesson technical"]),             # inside the band
+    V("HOLD", None, ticker="A5", applied=["lesson technical"]),            # not scored yet
+    V("HOLD", -9.0, ticker="B1", applied=["context regime:RISK_OFF"]),
+    V("ACCUMULATE", -9.0, ticker="B2", applied=["guard news<=45"]),
+    V("HOLD", 9.0, ticker="B3", applied=["repeat-miss memory"]),
+    V("HOLD", 9.0, ticker="B3b", applied=["repeat-miss memory (bearish)"]),   # softened bearish call: not audited as bullish
+    V("BUY", 9.0, ticker="B4", applied=["confidence model"]),              # not a correction
+    V("BUY", 9.0, ticker="B5", applied=[]), V("BUY", 9.0, ticker="B6"), V("BUY", 9.0, ticker="B7", applied="junk"),
+]
+aud = {a["correction"]: a for a in sc.corrections_audit(aud_rows)}
+la = aud["Lesson: leading input"]
+check("each correction is graded on what the stock then did",
+      (la["fired"], la["scored"], la["right"], la["cost_a_gain"], la["neutral"]) == (5, 4, 2, 1, 1), la)
+check("the average result after the correction is reported", la["avg_excess_after"] == round((-9 - 8 + 9 + 0.2) / 4, 2))
+check("every kind of correction is audited", set(aud) == {
+    "Lesson: leading input", "Lesson: market or volatility", "Learned guard", "Repeat-miss memory"}, set(aud))
+check("a correction that cost a gain is counted as such", aud["Repeat-miss memory"]["cost_a_gain"] == 1
+      and aud["Learned guard"]["right"] == 1)
+check("re-weighting notes and junk are not counted as corrections",
+      sum(a["fired"] for a in aud.values()) == 8)
+check("no rows / junk → empty audit", sc.corrections_audit([]) == [] and sc.corrections_audit(None) == []
+      and sc.corrections_audit(["x", None, {"applied": 5}]) == [])
+check("the audit is part of the scorecard", sc.build(aud_rows, [], [], [], None)["analyze"]["corrections_audit"][0]["fired"] >= 1)
+
+# The ledger records which corrections fired
+dl = make_decision(**kw, timing=TIM, learned=S({"lead_guards": [{"component": lead}]}))
+check("the verdict carries the correction that changed it", ("lesson " + lead) in dl["learning"]["applied"])
+vl.record_verdict("APPL1", dl, price=100.0, date="2026-12-10")
+vl.record_verdict("APPL2", b0, price=100.0, date="2026-12-10")
+rows_l = {r["ticker"]: r for r in vl.ledger_rows("verdict")}
+check("the ledger stores it with the verdict", rows_l["APPL1"]["applied"] == dl["learning"]["applied"]
+      and rows_l["APPL2"]["applied"] == [], (rows_l["APPL1"].get("applied"), rows_l["APPL2"].get("applied")))
+led_now = sl._read_ledgers()["verdict"]
+check("the learner reads it back as a list",
+      [r for r in led_now if r["ticker"] == "APPL1"][0]["applied"] == dl["learning"]["applied"]
+      and [r for r in led_now if r["ticker"] == "APPL2"][0]["applied"] == [])
+for junk in ({"ok": True, "action": "BUY", "learning": "x"}, {"ok": True, "action": "BUY", "learning": {"applied": "x"}},
+             {"ok": True, "action": "BUY", "learning": {"applied": [1, None, {"a": 1}]}}, {"ok": True, "action": "BUY"}):
+    check(f"junk learning notes are stored as none: {str(junk)[30:70]}", vl._applied_json(junk) is None)
+# An older database without the column is migrated in place and keeps its rows.
+old2 = os.path.join(TMP, "old_verdict.db")
+c = sqlite3.connect(old2)
+c.execute("""CREATE TABLE verdict_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT NOT NULL,
+    date TEXT NOT NULL, action TEXT NOT NULL, stance TEXT, conviction INTEGER, composite REAL, components TEXT,
+    prob_up_30 REAL, price REAL NOT NULL, outcome_7 REAL, outcome_30 REAL, scored_at TEXT, UNIQUE(ticker, date))""")
+c.execute("INSERT INTO verdict_ledger (ticker, date, action, price) VALUES ('OLDX', '2026-11-01', 'BUY', 50.0)")
+c.commit()
+c.close()
+os.environ["DB_PATH"] = old2
+ok_w = vl.record_verdict("NEWX", dl, price=100.0, date="2026-12-10")
+rows_o = {r["ticker"]: r for r in vl.ledger_rows("verdict")}
+check("old database: the new column is added, old rows kept, new rows written",
+      ok_w is True and rows_o["OLDX"]["applied"] == [] and rows_o["OLDX"]["action"] == "BUY"
+      and rows_o["NEWX"]["applied"] == dl["learning"]["applied"], rows_o.get("NEWX"))
+os.environ["DB_PATH"] = _keep
+
+# ── 13. The whole loop, unattended ───────────────────────────────────────────
+# No function here is called by a person in production: the ledger is written
+# by page views and the background passes, outcomes by the scoring sweep, and
+# the learning cycle by the scheduler. The test drives exactly those calls.
+print("[13] unattended loop")
+os.environ["DB_PATH"] = os.path.join(TMP, "auto.db")
+main._utc_clock = lambda: datetime.utcnow()
+_today = datetime.utcnow()
+flat_idx = daily(250, _today - timedelta(days=1), px0=500.0)
+flat_idx = [(d_, 500.0) for d_, _ in flat_idx]
+md.get_historical_data = lambda *a, **k: [{"date": d_, "close": c} for d_, c in flat_idx]
+qe._PRICE_DATA_LASTGOOD.clear()
+main._learning_state.update(running=False, skipped=None)
+
+
+def monday(weeks_ago):
+    d_ = _today - timedelta(days=7 * weeks_ago)
+    return d_ - timedelta(days=d_.weekday())
+
+
+def record_phase(decision, weeks, outcome, tag):
+    conn_ = None
+    for w in weeks:
+        for k in range(2):
+            day = (monday(w) + timedelta(days=k)).strftime("%Y-%m-%d")
+            vl.record_verdict("%s%d_%d" % (tag, w, k), decision, price=100.0, date=day)
+    conn_ = vl._conn()
+    conn_.execute("UPDATE verdict_ledger SET outcome_30=?, outcome_7=? WHERE ticker LIKE ?", (outcome, outcome / 2, tag + "%"))
+    conn_.commit()
+    conn_.close()
+
+
+base = make_decision(**kw, timing=TIM)
+check("loop fixture: baseline verdict is a BUY with no learned change",
+      base["action"] == "BUY" and sl.is_prior(sl.active_params(fresh=True)))
+# Phase 1: bullish calls led by one input are made for 14 weeks and lose.
+record_phase(base, range(22, 36), -9.0, "L")
+res1 = main._run_learning_cycle()
+act1 = sl.active_params(fresh=True)
+check("after the losses are scored, the cycle adopts a correction by itself",
+      res1 and res1.get("changed") and [g["component"] for g in act1["lead_guards"]] == [lead]
+      and any("New lesson" in c for c in res1["changes"]), res1)
+d_after = make_decision(**kw, timing=TIM, learned=main._learned_params_safe())
+check("the very next verdict is more cautious, and says why",
+      ORDER_[d_after["action"]] < ORDER_["BUY"] and d_after["learning"]["applied"]
+      and any(("Lesson from the record" in r) or ("Learned guard" in r) or ("Repeat-miss" in r) for r in d_after["risks"]),
+      (d_after["action"], d_after["learning"]))
+check("the lesson is in the public change log with a version number",
+      any("New lesson" in c for h_ in sl.state_report().get("history") or [] for c in h_.get("changes") or [])
+      and sl.state_report().get("version", 0) >= 1)
+sc_now = body(main.learning_scorecard(Req()))
+check("the scorecard shows the same record the learner acted on",
+      sc_now["analyze"]["record"]["bad"] == 28 and sc_now["analyze"]["what_misled"][0]["calls"] == 28
+      and sc_now["benchmark"] is True, sc_now["analyze"]["record"])
+# Phase 2: the same kind of call, now stepped down by the lesson, starts winning.
+record_phase(d_after, range(5, 21), 9.0, "W")
+rows_w = [r for r in vl.ledger_rows("verdict", limit=5000) if r["ticker"].startswith("W")]
+check("stepped-down calls are stored with the correction that changed them",
+      len(rows_w) == 32 and all(r["applied"] for r in rows_w))
+retired = False
+logs = []
+for _ in range(6):
+    r_ = main._run_learning_cycle()
+    logs += (r_ or {}).get("changes") or []
+    if not sl.active_params(fresh=True)["lead_guards"]:
+        retired = True
+        break
+check("once those calls beat the index, the system withdraws its own correction",
+      retired and any("Lesson retired" in c for c in logs), logs)
+main._scorecard_cache["at"] = 0.0
+aud2 = {a["correction"]: a for a in body(main.learning_scorecard(Req()))["analyze"]["corrections_audit"]}
+check("…and its audit shows the correction had started costing gains",
+      any(a["cost_a_gain"] >= 20 for a in aud2.values()), aud2)
+import inspect
+src_sweep = inspect.getsource(main._verdict_ledger_autosweep)
+check("the scheduler runs this loop with no one involved: scoring sweep, then the learning cycle",
+      "_sweep_verdict_ledger()" in src_sweep and "_learning_cycle_with_retry" in src_sweep and "while True" in src_sweep)
+os.environ["DB_PATH"] = _keep
 
 print(f"\ntest_scorecard: {P} passed, {F} failed")
 sys.exit(1 if F else 0)

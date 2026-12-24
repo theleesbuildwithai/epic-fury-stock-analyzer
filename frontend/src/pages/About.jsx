@@ -357,6 +357,8 @@ const LEARN_AREAS = [
     'Names it has repeatedly misjudged, stepped one notch toward Hold',
     'Conditions under which its bullish reads have reliably lost',
     'Which input led the calls that graded bad: bullish calls led by that input are stepped one notch down until its record recovers',
+    'Where mistakes cluster: a market regime or a volatility bucket in which bullish calls keep failing gets the same one-notch step',
+    'Whether its own corrections were right: every stepped-down call is still graded as the call it would have been, so a correction that stops being needed retires itself',
     'Whether the market calls for a different mix: calm, mixed and stressed tapes each keep their own record',
     'How often calls that looked like this one were right, which sets how much conviction it states',
   ]],
@@ -390,6 +392,7 @@ const LEARN_RULES = [
   ['Capital first', 'Learning can re-weigh evidence and remove a bullish call. It cannot switch off the earnings gate, the entry-timing cap or any other guard.'],
   ['Self-correcting', 'A learned setting that underperforms on later calls is reversed and paused, without anyone stepping in.'],
   ['Champion and challenger', 'A new set of weights that passes the test is still not used. It runs in shadow beside the live set and takes over only after it wins on calls made after it was proposed.'],
+  ['Size counts, not just the count', 'A few large misses outweigh many small wins. An input is flagged when the calls it led lost to the index by a wide margin on average, even if most of them were right.'],
   ['Many tries, one bar', 'When fourteen signals are tested at once, a few will look good by chance. The bar rises with the number of tries, so luck is not promoted.'],
 ]
 

@@ -446,6 +446,9 @@ def _learned_view(learned):
         "lead_guards": [g.get("component") for g in (L.get("lead_guards") or [])
                         if isinstance(g, dict) and g.get("component") in base]
                        if isinstance(L.get("lead_guards"), list) else [],
+        "ctx_guards": [g.get("id") for g in (L.get("ctx_guards") or [])
+                       if isinstance(g, dict) and isinstance(g.get("id"), str)]
+                      if isinstance(L.get("ctx_guards"), list) else [],
         "breadth_caution": L.get("breadth_caution") if isinstance(L.get("breadth_caution"), dict) else None,
         "blend": L.get("news_blend") if isinstance(L.get("news_blend"), dict) else None,
         "geo_scores": L.get("geo_scores") if isinstance(L.get("geo_scores"), dict) else None,
@@ -672,6 +675,30 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
                 f"have graded bad more often than good — stepped down to {action}")
             learned_notes.append(f"lesson {_lead}")
 
+    # 6c. Context lessons — bullish calls made in this market regime, or on a
+    #     stock this volatile, have graded bad more often than good. Still at
+    #     most one learned step from 6 / 6b / 6c together.
+    if action in _NOTCH_DOWN and LV["ctx_guards"] and not any(
+            n.startswith(("guard ", "lesson ")) for n in learned_notes):
+        _ctx_now = []
+        if regime in REGIMES:
+            _ctx_now.append(("regime:%s" % regime, {
+                "RISK_ON": "a calm, rising market", "NEUTRAL": "a mixed market",
+                "RISK_OFF": "a stressed market"}[regime]))
+        _av = _num(annual_vol_pct)
+        if _av is not None and _av > 0:
+            _vb = "low" if _av < 22.0 else ("mid" if _av < 35.0 else "high")
+            _ctx_now.append(("vol:%s" % _vb, {"low": "quiet stocks", "mid": "average-volatility stocks",
+                                               "high": "volatile stocks"}[_vb]))
+        for _cid, _words in _ctx_now:
+            if _cid in LV["ctx_guards"]:
+                action = _NOTCH_DOWN[action]
+                guards.append(
+                    f"Lesson from the record: bullish calls made in {_words} have graded bad more "
+                    f"often than good — stepped down to {action}")
+                learned_notes.append(f"context {_cid}")
+                break
+
     # 7. Repeat-miss memory — a name the system has kept getting wrong in the
     #    same direction is stepped one notch toward HOLD.
     _mem = LV["memory"].get(str(ticker or "").upper()) if ticker else None
@@ -694,7 +721,7 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
                 "Repeat-miss memory: after earlier bearish calls this name beat the index"
                 + (f" by {abs(_ra):.1f}% on average" if _ra is not None else "")
                 + " — REDUCE softened to HOLD")
-            learned_notes.append("repeat-miss memory")
+            learned_notes.append("repeat-miss memory (bearish)")
 
     stance = ("BULLISH" if composite >= _ACCUMULATE + _shift
               else "BEARISH" if composite < _HOLD_FLOOR

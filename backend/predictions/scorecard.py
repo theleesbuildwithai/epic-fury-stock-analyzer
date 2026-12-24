@@ -347,6 +347,115 @@ def _repeat(graded):
     return out[:10]
 
 
+def _vol_bucket(vol):
+    v = _num(vol)
+    if v is None or v <= 0:
+        return None
+    return "quiet stock" if v < 22.0 else ("average-volatility stock" if v < 35.0 else "volatile stock")
+
+
+def _conviction_band(c):
+    v = _num(c)
+    if v is None:
+        return None
+    return "low conviction (<40)" if v < 40 else ("medium conviction (40-59)" if v < 60 else "high conviction (60+)")
+
+
+_REGIME_WORDS = {"RISK_ON": "calm, rising market", "NEUTRAL": "mixed market", "RISK_OFF": "stressed market"}
+
+
+def _contexts(row, grade):
+    """Every condition a call was made under, in plain words."""
+    out = []
+    if row.get("regime") in _REGIME_WORDS:
+        out.append(("Market", _REGIME_WORDS[row["regime"]]))
+    vb = _vol_bucket(row.get("vol"))
+    if vb:
+        out.append(("Volatility", vb))
+    tg = row.get("timing_grade")
+    if isinstance(tg, str) and tg:
+        out.append(("Entry timing", tg.replace("_", " ").title()))
+    cb = _conviction_band(row.get("conviction"))
+    if cb:
+        out.append(("Conviction", cb))
+    a = attribute(row, grade)
+    if a:
+        out.append(("Led by", a["label"]))
+    return out
+
+
+def concentration(graded, min_calls=5):
+    """Where the bad calls cluster. For every condition a decided call was
+    made under: how many calls, how many were bad, and the lift — that
+    condition's bad rate divided by the bad rate of all decided calls. A lift
+    of 1.5 means mistakes were half again as common there."""
+    dec = [(r, g) for r, g in graded if g.get("final") and g["grade"] in ("GOOD", "BAD")]
+    if not dec:
+        return []
+    base = sum(1 for _, g in dec if g["grade"] == "BAD") / float(len(dec))
+    acc = {}
+    for r, g in dec:
+        for kind, label in _contexts(r, g):
+            e = acc.setdefault((kind, label), {"calls": 0, "bad": 0, "clusters": set()})
+            e["calls"] += 1
+            e["bad"] += 1 if g["grade"] == "BAD" else 0
+            e["clusters"].add((r.get("ticker"), _week(r.get("date"))))
+    out = []
+    for (kind, label), e in acc.items():
+        if e["calls"] < min_calls:
+            continue
+        rate = e["bad"] / float(e["calls"])
+        out.append({"condition": kind, "value": label, "calls": e["calls"], "bad": e["bad"],
+                    "independent": min(e["calls"], len(e["clusters"])),
+                    "bad_rate": round(rate * 100, 1),
+                    "lift": round(rate / base, 2) if base > 0 else None})
+    out.sort(key=lambda x: (-(x["lift"] or 0), -x["calls"], x["condition"], x["value"]))
+    return out[:12]
+
+
+_CORRECTION_KINDS = (("guard ", "Learned guard"), ("lesson ", "Lesson: leading input"),
+                     ("context ", "Lesson: market or volatility"),
+                     ("repeat-miss memory", "Repeat-miss memory"))
+
+
+def corrections_audit(rows):
+    """Were the system's own corrections right? Every verdict records which
+    learned correction changed it. Each such call is graded as the bullish
+    call it would have been: if the stock then lagged the index, stepping it
+    down was right; if it beat the index, the correction cost a gain."""
+    acc = {}
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        notes = r.get("applied") if isinstance(r.get("applied"), list) else []
+        kinds = {label for n in notes if isinstance(n, str)
+                 for prefix, label in _CORRECTION_KINDS
+                 if (n == prefix if prefix == "repeat-miss memory" else n.startswith(prefix))}
+        if not kinds:
+            continue
+        g = grade_verdict(dict(r, action="BUY"))
+        for k in kinds:
+            e = acc.setdefault(k, {"fired": 0, "scored": 0, "right": 0, "cost_a_gain": 0, "neutral": 0, "sum": 0.0})
+            e["fired"] += 1
+            if not g.get("final") or g["grade"] not in ("GOOD", "BAD", "NEUTRAL"):
+                continue
+            e["scored"] += 1
+            e["right" if g["grade"] == "BAD" else "cost_a_gain" if g["grade"] == "GOOD" else "neutral"] += 1
+            e["sum"] += g.get("excess") or 0.0
+    out = []
+    for k, e in sorted(acc.items()):
+        out.append({"correction": k, "fired": e["fired"], "scored": e["scored"], "right": e["right"],
+                    "cost_a_gain": e["cost_a_gain"], "neutral": e["neutral"],
+                    "avg_excess_after": round(e["sum"] / e["scored"], 2) if e["scored"] else None})
+    return out
+
+
+def _largest(graded, limit=5):
+    rows = [(r, g) for r, g in graded if g["grade"] == "BAD" and g.get("final") and g.get("excess") is not None]
+    rows.sort(key=lambda x: -abs(x[1]["excess"]))
+    return [_brief(r, g, attribute(r, g)) for r, g in rows[:limit]]
+
+
 def breadth_bucket(adv_pct):
     v = _num(adv_pct)
     if v is None:
@@ -431,6 +540,9 @@ def build(verdict_rows=None, stb_rows=None, news_rows=None, market_rows=None,
         page["what_misled"] = _causes(vg, "BAD")
         page["what_worked"] = _causes(vg, "GOOD")
         page["repeat_misses"] = _repeat(vg)
+        page["where_mistakes_concentrate"] = concentration(vg)
+        page["largest_misses"] = _largest(vg)
+        page["corrections_audit"] = corrections_audit(only(verdict_rows))
         out["analyze"] = page
     except Exception:
         out["analyze"] = {"record": tally([])}
