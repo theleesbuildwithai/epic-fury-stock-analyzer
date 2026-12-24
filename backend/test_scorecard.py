@@ -383,16 +383,74 @@ check("no unattended read during the session", CALLS == [])
 main._utc_clock = lambda: datetime(2026, 12, 19, 21, 0)
 main._session_autolog()
 check("no unattended read on a weekend", CALLS == [])
-main._utc_clock = lambda: datetime(2026, 12, 17, 21, 0)
+main._utc_clock = lambda: datetime(2026, 12, 17, 21, 30)
 main._session_autolog()
 main._session_autolog()
 main._session_autolog()
 check("after the close: exactly one read for the day", len(CALLS) == 1, len(CALLS))
-main._session_log.update(key=None, done_day=None)
+main._session_log.update(key=None, done_day=None, final_day=None)
 SUMMARY = dict(SUMMARY, market_open=True)
 main._session_autolog()
 main._session_autolog()
 check("while the market still reads open it keeps checking", len(CALLS) == 3, len(CALLS))
+# A closed read in the first minutes after the bell is refused — and must be retried, not given up on.
+vl.record_session = lambda ov, td, final=False, today=None: _real_rs(
+    ov, td, final=final, today=main._utc_clock().strftime("%Y-%m-%d"))
+D3 = "2026-12-08"
+SUMMARY = dict(SUMMARY, market_open=False, trading_date=D3, market_overview=dict(OV, advancing=71, declining=20))
+main._session_log.update(key=None, done_day=None, final_day=None)
+main._utc_clock = lambda: datetime(2026, 12, 8, 21, 2)           # 16:02 New York
+check("a closed read at 16:02 is refused and the day is not marked done",
+      main._session_autolog() is False and main._session_log["done_day"] is None and not mrow(D3))
+main._utc_clock = lambda: datetime(2026, 12, 8, 21, 17)
+_c0 = len(CALLS)
+check("…the next pass logs it", main._session_autolog() is True and mrow(D3)[0]["breadth_final"] == 1
+      and mrow(D3)[0]["adv_pct"] == 71.0 and main._session_log["done_day"] == "2026-12-08")
+main._session_autolog()
+check("…and then stops for the day", len(CALLS) == _c0 + 1)
+# A ledger write that fails is retried on the next pass.
+D4 = "2026-12-09"
+SUMMARY = dict(SUMMARY, trading_date=D4, market_overview=dict(OV, advancing=33, declining=60))
+main._session_log.update(key=None, done_day=None, final_day=None)
+main._utc_clock = lambda: datetime(2026, 12, 9, 21, 30)
+vl.record_session = lambda *a, **k: False
+check("a failed write does not mark the day done", main._session_autolog() is False
+      and main._session_log["done_day"] is None)
+vl.record_session = lambda ov, td, final=False, today=None: _real_rs(
+    ov, td, final=final, today=main._utc_clock().strftime("%Y-%m-%d"))
+main._session_log["key"] = None
+check("…and succeeds on the next pass", main._session_autolog() is True and mrow(D4)[0]["adv_pct"] == 33.0)
+# No date on the read (Yahoo batch timed out, quotes from the fallback source).
+D5 = "2026-12-10"
+SUMMARY = dict(SUMMARY, trading_date=None, market_overview=dict(OV, advancing=48, declining=40))
+main._session_log.update(key=None, done_day=None, final_day=None)
+main._utc_clock = lambda: datetime(2026, 12, 10, 21, 30)
+check("an undated closing read is dated from the exchange clock and logged",
+      main._session_autolog() is True and mrow(D5)[0]["breadth_final"] == 1 and mrow(D5)[0]["adv_pct"] == 48.0
+      and main._session_log["done_day"] == "2026-12-10" and main._session_log["clock_dated"] >= 1)
+main._session_log.update(key=None, done_day=None, final_day=None)
+_before = len(vl.ledger_rows("market", limit=500))
+for name, clock, is_open in (
+        ("before the open", datetime(2026, 12, 11, 13, 0), False),
+        ("during the session", datetime(2026, 12, 11, 18, 0), True),
+        ("at 16:02", datetime(2026, 12, 11, 21, 2), False),
+        ("on a Saturday", datetime(2026, 12, 12, 21, 30), False),
+        ("on Christmas Day", datetime(2026, 12, 25, 21, 30), False),
+        ("on New Year's Day", datetime(2027, 1, 1, 21, 30), False)):
+    main._utc_clock = lambda c=clock: c
+    main._session_log["key"] = None
+    check(f"an undated read is never dated {name}",
+          main._record_session_safe(dict(SUMMARY, market_open=is_open)) is False
+          and len(vl.ledger_rows("market", limit=500)) == _before)
+check("the clock gives no session date outside a trading day's close",
+      main._session_date_after_close() is None)
+main._utc_clock = lambda: datetime(2026, 7, 6, 20, 30)           # summer: 16:30 New York
+check("summer time is handled", main._session_date_after_close() == "2026-07-06")
+main._utc_clock = lambda: datetime(2026, 7, 6, 20, 2)
+check("…and the five-minute margin holds in summer", main._session_date_after_close() is None)
+SUMMARY = dict(SUMMARY, trading_date=TD, market_open=True)
+main._utc_clock = lambda: datetime(2026, 12, 17, 21, 30)
+vl.record_session = _real_rs
 main.get_daily_summary = lambda watchlist_tickers=None: (_ for _ in ()).throw(RuntimeError("boom"))
 check("a failing summary never escapes the unattended log", main._session_autolog() is False)
 

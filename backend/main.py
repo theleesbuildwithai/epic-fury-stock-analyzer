@@ -5731,7 +5731,8 @@ def system_health(request: Request):
                 "running", "last_run", "built", "failed", "restored", "last_error")}
             out["learning"]["index_series"] = dict(_bench_info)
             out["learning"]["cycle_skipped"] = _learning_state.get("skipped")
-            out["learning"]["session_log"] = {"written": _session_log["written"], "last": _session_log["last"]}
+            out["learning"]["session_log"] = {"written": _session_log["written"], "last": _session_log["last"],
+                                              "clock_dated": _session_log["clock_dated"]}
         except Exception:
             out["learning"] = {"enabled": None}
     except Exception:
@@ -6303,7 +6304,43 @@ def _learning_cycle_with_retry(sleep):
     return False
 
 
-_session_log = {"key": None, "done_day": None, "written": 0, "last": None}
+_session_log = {"key": None, "done_day": None, "written": 0, "last": None, "final_day": None,
+                "clock_dated": 0}
+
+
+def _et_now():
+    import pytz as _tz_et
+    return _tz_et.utc.localize(_utc_clock()).astimezone(_tz_et.timezone("US/Eastern"))
+
+
+def _session_date_after_close():
+    """Today's session date from the exchange clock, or None.
+
+    The summary takes its date from the Yahoo batch; when that batch times out
+    the quotes come from CNBC and carry no date, and the session used to go
+    unlogged. After the closing bell on a trading day the date is not in
+    doubt, so the clock supplies it. At any other time (pre-market, weekend,
+    holiday) nothing is inferred."""
+    try:
+        et = _et_now()
+        if et.weekday() >= 5 or et.hour * 60 + et.minute < 16 * 60 + 5:
+            return None
+        from analysis.extras import _get_market_holidays as _gmh
+        if et.date() in _gmh(et.year):
+            return None
+        return et.strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def _session_final_logged(day):
+    """True when the ledger already holds the closing breadth for `day`."""
+    try:
+        from predictions.verdict_ledger import ledger_rows as _lr_sf
+        return any(str(r.get("date"))[:10] == day and r.get("breadth_final") == 1
+                   and r.get("adv_pct") is not None for r in _lr_sf("market", limit=15))
+    except Exception:
+        return False
 
 
 def _record_session_safe(summary):
@@ -6314,15 +6351,22 @@ def _record_session_safe(summary):
         if not isinstance(summary, dict):
             return False
         td, ov = summary.get("trading_date"), summary.get("market_overview")
-        if not td or not isinstance(ov, dict):
+        if not isinstance(ov, dict):
             return False
         final = not bool(summary.get("market_open"))
+        clock_dated = False
+        if not td:
+            # No date on the read (quotes came from the fallback source):
+            # only a closing read can be dated, and only from the clock.
+            td = _session_date_after_close() if final else None
+            if not td:
+                return False
+            clock_dated = True
         if final:
             # "Closed" before the opening bell is not a closing read: a bar
             # dated today that appears pre-market must never be stored as the
             # session's final breadth.
-            import pytz as _tz_sl
-            et = _tz_sl.utc.localize(_utc_clock()).astimezone(_tz_sl.timezone("US/Eastern"))
+            et = _et_now()
             if str(td)[:10] > et.strftime("%Y-%m-%d"):
                 return False
             if str(td)[:10] == et.strftime("%Y-%m-%d") and et.hour * 60 + et.minute < 16 * 60 + 5:
@@ -6333,7 +6377,10 @@ def _record_session_safe(summary):
         _session_log["key"] = key
         from predictions.verdict_ledger import record_session as _rs
         wrote = bool(_rs(ov, td, final=final))
+        if final and (wrote or _session_final_logged(str(td)[:10])):
+            _session_log["final_day"] = str(td)[:10]
         if wrote:
+            _session_log["clock_dated"] += int(clock_dated)
             _session_log["written"] += 1
             _session_log["last"] = str(td)[:10]
             _scorecard_cache["at"] = 0.0
@@ -6349,9 +6396,10 @@ def _record_session_safe(summary):
 
 
 def _session_autolog():
-    """After the US close on weekdays, log the session once even if nobody
-    opened Daily Summary. One cached summary read; stops for the day as soon
-    as a closed-market read has been seen."""
+    """After the US close on weekdays, log the session even if nobody opened
+    Daily Summary. One cached summary read per pass; stops for the day only
+    once the closing breadth is actually in the ledger — a refused or failed
+    write is tried again on the next pass."""
     try:
         now = _utc_clock()
         mins = now.hour * 60 + now.minute
@@ -6361,9 +6409,12 @@ def _session_autolog():
         if _session_log["done_day"] == day:
             return False
         out = get_daily_summary()
-        if isinstance(out, dict) and out.get("trading_date") and not out.get("market_open"):
-            _session_log["done_day"] = day
-        return _record_session_safe(out)
+        wrote = _record_session_safe(out)
+        if isinstance(out, dict) and not out.get("market_open"):
+            td = str(out.get("trading_date") or _session_date_after_close() or "")[:10]
+            if td and (_session_log.get("final_day") == td or _session_final_logged(td)):
+                _session_log["done_day"] = day
+        return wrote
     except Exception:
         return False
 
