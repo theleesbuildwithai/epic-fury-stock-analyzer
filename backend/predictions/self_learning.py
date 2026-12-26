@@ -76,6 +76,8 @@ PRIOR = {
     "lead_guards": [],          # inputs whose bullish calls keep grading bad
     "ctx_guards": [],           # regimes / volatility buckets where they do
     "breadth_caution": None,    # latest session's breadth has preceded a weaker index
+    "hold_guards": [],          # conditions under which Hold calls keep missing a warning
+    "rank_caution": None,       # stronger calls have not been beating weaker ones
     "news_blend": {"stock": 0.55, "market": 0.25, "sector": 0.20},
     "source_trust": {},
     "geo_scores": {"CRITICAL": 25.0, "ELEVATED": 40.0},
@@ -430,6 +432,26 @@ def sanitize(params):
                 out["breadth_caution"] = {"bucket": bc["bucket"], "date": bc["date"][:10],
                                           "avg": round(_clamp(avg, -20.0, 0.0), 2),
                                           "n": int(_num(bc.get("n")) or 0)}
+        except (TypeError, ValueError):
+            pass
+    hold, seen_h = [], set()
+    if isinstance(p.get("hold_guards"), list):
+        for g in p["hold_guards"][:40]:
+            hid = g.get("id") if isinstance(g, dict) else None
+            if isinstance(hid, str) and hid in HOLD_CANDIDATES and hid not in seen_h and len(hold) < 4:
+                seen_h.add(hid)
+                hold.append({"id": hid, "n": int(_num(g.get("n")) or 0),
+                             "avg": round(_clamp(_num(g.get("avg")) or 0.0, -50.0, 0.0), 2)})
+    out["hold_guards"] = hold
+    rc = p.get("rank_caution")
+    out["rank_caution"] = None
+    if isinstance(rc, dict) and isinstance(rc.get("date"), str):
+        try:
+            datetime.strptime(rc["date"][:10], "%Y-%m-%d")
+            ic = _num(rc.get("ic"))
+            if ic is not None and ic < 0:
+                out["rank_caution"] = {"date": rc["date"][:10], "ic": round(_clamp(ic, -1.0, 0.0), 4),
+                                       "weeks": int(_num(rc.get("weeks")) or 0)}
         except (TypeError, ValueError):
             pass
     out["news_blend"] = _norm_blend(p.get("news_blend") if isinstance(p.get("news_blend"), dict) else {})
@@ -858,6 +880,38 @@ CTX_KEEP_P = 0.25              # a live context lesson is kept on weaker evidenc
 CTX_FDR_Q = 0.05               # false-discovery rate allowed across the six contexts
 
 
+# Replay as a starting belief: an input or a context that failed over three
+# replayed years needs half the live evidence to become a lesson — but never
+# none. Replay alone changes nothing.
+PRIOR_MIN_INDEPENDENT = 6
+CTX_PRIOR_P = 0.05             # a replay-flagged context: its own test, without the six-way correction
+REPLAY_PRIOR_WEEKS, REPLAY_PRIOR_T, REPLAY_PRIOR_MEAN = 26, -3.0, -1.0
+REPLAY_PRIOR_LATE_WEEKS = 8
+
+# Hold calls that keep missing a warning. Tested conditions: a weak input, a
+# stressed market, a volatile stock.
+HOLD_CANDIDATES = tuple([g[0] for g in _GUARD_CANDIDATES] + ["regime:RISK_OFF", "vol:high"])
+HOLD_MIN_CLUSTERS = 14
+HOLD_MEAN, HOLD_T, HOLD_T_KEEP, HOLD_FDR_Q = -3.0, -3.5, -1.5, 0.05
+
+RANK_WINDOW_DAYS = 150
+RANK_MIN_WEEKS, RANK_T, RANK_T_KEEP, RANK_IC = 8, -3.2, -1.0, -0.05
+
+
+def hold_condition(hid, components, regime, vol):
+    """True when a verdict's inputs meet the hold-lesson condition `hid`."""
+    try:
+        if hid == "regime:RISK_OFF":
+            return regime == "RISK_OFF"
+        if hid == "vol:high":
+            return vol_bucket(vol) == "high"
+        comp, _, cut = str(hid).partition("<=")
+        v = _num((components or {}).get(comp))
+        return comp in COMPONENTS and v is not None and v <= float(cut)
+    except (TypeError, ValueError):
+        return False
+
+
 def vol_bucket(vol):
     """low / mid / high, on the same edges the stop and target engine uses."""
     v = _num(vol)
@@ -908,10 +962,79 @@ def _bullish_graded(rows, today):
             continue
         if str(r.get("action") or "").upper() not in sc.BULL and not stepped_down(r):
             continue
-        g = sc.grade_verdict(dict(r, action="BUY"))
-        if g.get("final") and g["grade"] in ("GOOD", "BAD", "NEUTRAL"):
+        as_buy = dict(r, action="BUY")
+        g = sc.grade_verdict(as_buy)
+        # A result made by one outsized session, or resting on an unreliable
+        # entry price, says nothing about the read: it teaches no lesson.
+        if g.get("final") and g["grade"] in ("GOOD", "BAD", "NEUTRAL") and sc.learnable(as_buy, g):
             out.append((r, g))
     out.sort(key=lambda x: str(x[0].get("date")))
+    return out
+
+
+def _week_stats(items):
+    """Mean result and t-statistic over calendar weeks (one figure per week:
+    replayed stocks move together, so a week is one observation)."""
+    weeks = {}
+    for r, g in items:
+        if g.get("excess") is not None:
+            weeks.setdefault(_week(r.get("date")), []).append(g["excess"])
+    means = [sum(v) / len(v) for _k, v in sorted(weeks.items())]
+    n = len(means)
+    if n < 3:
+        return n, None, None, means
+    m = sum(means) / n
+    var = sum((x - m) ** 2 for x in means) / (n - 1)
+    return n, m, (m / math.sqrt(var / n) if var > 0 else None), means
+
+
+def replay_priors(replay_rows, today):
+    """What three replayed years say before the live record can: the inputs
+    and contexts whose bullish reads lost to the index, week after week, and
+    still did in the most recent year. Returns {"leads", "contexts",
+    "evidence"}. These lower the live evidence needed for a lesson; they are
+    never a lesson by themselves. Never raises."""
+    out = {"leads": [], "contexts": [], "evidence": {}}
+    try:
+        from predictions import scorecard as sc
+        by, late_cut = {}, None
+        try:
+            late_cut = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=365)).strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            pass
+        for r in replay_rows or []:
+            if not isinstance(r, dict) or str(r.get("action") or "").upper() not in sc.BULL:
+                continue
+            as_buy = dict(r, action="BUY")
+            g = sc.grade_verdict(as_buy)
+            if not g.get("final") or g["grade"] not in ("GOOD", "BAD", "NEUTRAL"):
+                continue
+            a = sc.attribute(as_buy, g)
+            keys = (["lead:%s" % a["component"]] if a else []) + row_contexts(r)
+            for k in keys:
+                by.setdefault(k, []).append((r, g))
+        pvals, cand = {}, {}
+        for k, items in by.items():
+            n, m, t, _means = _week_stats(items)
+            good = sum(1 for _r, g in items if g["grade"] == "GOOD")
+            bad = sum(1 for _r, g in items if g["grade"] == "BAD")
+            late = [x for x in items if late_cut and str(x[0].get("date")) >= late_cut]
+            ln, lm, _lt, _ = _week_stats(late)
+            out["evidence"][k] = {"weeks": n, "avg_excess": round(m, 2) if m is not None else None,
+                                  "t": round(t, 2) if t is not None else None, "good": good, "bad": bad}
+            if n < REPLAY_PRIOR_WEEKS or t is None:
+                continue
+            pvals[k] = _norm_cdf(t)
+            if (m <= REPLAY_PRIOR_MEAN and t <= REPLAY_PRIOR_T and bad > good
+                    and ln >= REPLAY_PRIOR_LATE_WEEKS and lm is not None and lm < 0):
+                cand[k] = True
+        keep = fdr_pass(pvals, q=0.05)
+        for k in sorted(cand):
+            if k in keep:
+                (out["leads"] if k.startswith("lead:") else out["contexts"]).append(
+                    k[5:] if k.startswith("lead:") else k)
+    except Exception:
+        return {"leads": [], "contexts": [], "evidence": {}}
     return out
 
 
@@ -938,17 +1061,25 @@ def _cluster_stats(items):
             "mean": mean, "t": t}
 
 
-def _late_bad(items):
+def _prior_set(prior):
+    """A replay prior as a set of ids; anything malformed is no prior."""
+    try:
+        return {p for p in prior if isinstance(p, str)} if isinstance(prior, (list, tuple, set, frozenset)) else set()
+    except TypeError:
+        return set()
+
+
+def _late_bad(items, need=4):
     """The later half of the record still shows the problem."""
     dec = [g["grade"] for _, g in items if g["grade"] in ("GOOD", "BAD")]
     late = dec[len(dec) // 2:]
     late_ex = [g["excess"] for _, g in items[len(items) // 2:] if g.get("excess") is not None]
-    rate_ok = len(late) >= 4 and late.count("BAD") > late.count("GOOD")
-    size_ok = len(late_ex) >= 4 and sum(late_ex) / len(late_ex) < 0
+    rate_ok = len(late) >= need and late.count("BAD") > late.count("GOOD")
+    size_ok = len(late_ex) >= need and sum(late_ex) / len(late_ex) < 0
     return rate_ok, size_ok
 
 
-def learn_lead_guards(rows, today, current):
+def learn_lead_guards(rows, today, current, prior=()):
     """Lessons from the scorecard. Every graded bullish read names the input
     that argued hardest for it. Bullish calls led by one input are stepped one
     notch toward Hold when the calls it led have either
@@ -965,6 +1096,7 @@ def learn_lead_guards(rows, today, current):
     the record stops supporting it."""
     from predictions import scorecard as sc
     active = {g["component"] for g in current or [] if isinstance(g, dict)}
+    prior = _prior_set(prior)
     by = {}
     for r, g in _bullish_graded(rows, today):
         a = sc.attribute(dict(r, action="BUY"), g)
@@ -976,29 +1108,40 @@ def learn_lead_guards(rows, today, current):
         hi = None
         if st["decided"]:
             _lo, hi = sc.wilson(round(st["good"] / float(st["decided"]) * st["independent"]), st["independent"])
-        rate_late, size_late = _late_bad(items)
+        rate_late, size_late = _late_bad(items, need=3 if (comp in prior or comp in active) else 4)
         ev[comp] = {"good": st["good"], "bad": st["bad"], "independent": st["independent"],
-                    "upper_good_rate": hi,
+                    "clusters": st["clusters"], "upper_good_rate": hi,
                     "avg_excess": round(st["mean"], 2) if st["mean"] is not None else None,
                     "t": round(st["t"], 2) if st["t"] is not None else None}
         why = None
-        if st["independent"] >= LEAD_MIN_INDEPENDENT and hi is not None:
-            if hi < (LEAD_RETIRE if comp in active else LEAD_ADOPT) and rate_late:
+        # An input replay already flagged can be judged on half as many live
+        # stock-weeks. The bar itself is not lowered: the live record must
+        # show the problem just as clearly, only sooner.
+        # A lesson already live keeps the smaller sample too, so one cycle
+        # without the replay store (right after a restart) cannot drop it.
+        eased = comp in active
+        need = PRIOR_MIN_INDEPENDENT if (comp in prior or comp in active) else LEAD_MIN_INDEPENDENT
+        if comp in prior:
+            ev[comp]["replay_prior"] = True
+        if st["independent"] >= need and hi is not None:
+            if hi < (LEAD_RETIRE if eased else LEAD_ADOPT) and rate_late:
                 why = "rate"
-        if why is None and st["clusters"] >= LEAD_MIN_INDEPENDENT and st["t"] is not None:
-            t_bar = LEAD_SIZE_T_KEEP if comp in active else LEAD_SIZE_T
+        if why is None and st["clusters"] >= need and st["t"] is not None:
+            t_bar = LEAD_SIZE_T_KEEP if eased else LEAD_SIZE_T
             if st["mean"] <= LEAD_SIZE_MEAN and st["t"] <= t_bar and size_late:
                 why = "size"
         if why:
             ev[comp]["why"] = why
             out.append({"component": comp, "n": max(st["independent"], st["clusters"]),
                         "good": st["good"], "bad": st["bad"]})
-    tested = any(max(v["independent"], 0) >= LEAD_MIN_INDEPENDENT for v in ev.values())
+    tested = any(max(v["independent"], v.get("clusters") or 0)
+                 >= (PRIOR_MIN_INDEPENDENT if (c in prior or c in active) else LEAD_MIN_INDEPENDENT)
+                 for c, v in ev.items())
     return {"proposal": out, "status": "adopt" if (tested or active) else "insufficient",
             "evidence": ev}
 
 
-def learn_context_guards(rows, today, current):
+def learn_context_guards(rows, today, current, prior=()):
     """Where the mistakes concentrate. Bullish reads are split by the market
     regime and by the stock's volatility bucket they were made in. A context
     becomes a lesson when its bullish calls graded bad more often than good,
@@ -1007,6 +1150,7 @@ def learn_context_guards(rows, today, current):
     set for that many tries (false-discovery control); a live lesson is kept
     on weaker evidence so it does not flicker."""
     active = {g["id"] for g in current or [] if isinstance(g, dict)}
+    prior = _prior_set(prior)
     graded = _bullish_graded(rows, today)
     by = {}
     for r, g in graded:
@@ -1019,7 +1163,9 @@ def learn_context_guards(rows, today, current):
         rest = _cluster_stats([x for x in graded if cid not in row_contexts(x[0])])
         ev[cid] = {"good": st["good"], "bad": st["bad"], "independent": st["independent"]}
         n = st["independent"]
-        if n < LEAD_MIN_INDEPENDENT or not st["decided"]:
+        if cid in prior:
+            ev[cid]["replay_prior"] = True
+        if n < (PRIOR_MIN_INDEPENDENT if (cid in prior or cid in active) else LEAD_MIN_INDEPENDENT) or not st["decided"]:
             continue
         bad_rate = st["bad"] / float(st["decided"])
         rest_rate = rest["bad"] / float(rest["decided"]) if rest["decided"] else 0.5
@@ -1027,18 +1173,103 @@ def learn_context_guards(rows, today, current):
         z = (bad_rate * n - 0.5 * n - 0.5) / math.sqrt(0.25 * n)
         p = 1.0 - _norm_cdf(z)
         ev[cid].update(bad_rate=round(bad_rate * 100, 1), rest_bad_rate=round(rest_rate * 100, 1), p=round(p, 4))
-        rate_late, _ = _late_bad(items)
+        rate_late, _ = _late_bad(items, need=3 if (cid in prior or cid in active) else 4)
         # Every tested context enters the multiple-testing correction, whether
         # or not it looks bad: correcting only the ones that already look bad
         # would let luck through.
         pvals[cid] = p
         if bad_rate > 0.5 and bad_rate > rest_rate and rate_late:
             cand[cid] = {"id": cid, "n": n, "good": st["good"], "bad": st["bad"]}
-    keep = fdr_pass(pvals, q=CTX_FDR_Q) | {c for c in cand if c in active and pvals[c] <= CTX_KEEP_P}
+    keep = (fdr_pass(pvals, q=CTX_FDR_Q) | {c for c in cand if c in active and pvals[c] <= CTX_KEEP_P}
+            | {c for c in cand if c in prior and pvals[c] <= CTX_PRIOR_P})
     out = [cand[c] for c in CONTEXTS if c in keep and c in cand]
     tested = any(v.get("p") is not None for v in ev.values())
     return {"proposal": out, "status": "adopt" if (tested or active) else "insufficient",
             "evidence": ev}
+
+
+def _hold_graded(rows, today):
+    """Every Hold the evidence itself produced — and every one a hold lesson
+    has since stepped to Reduce — graded as a Hold, so the lesson keeps
+    testing itself. Holds that were bullish reads cut back by a guard are not
+    counted: those are judged as the bullish calls they were."""
+    from predictions import scorecard as sc
+    out = []
+    for r in rows or []:
+        if not isinstance(r, dict) or not r.get("date"):
+            continue
+        if _age_days(str(r["date"])[:10], today) > LESSON_WINDOW_DAYS:
+            continue
+        notes = r.get("applied") if isinstance(r.get("applied"), list) else []
+        was_held = any(isinstance(n, str) and n.startswith("hold-lesson ") for n in notes)
+        act, base = str(r.get("action") or "").upper(), str(r.get("base_action") or "").upper()
+        if not was_held and not (act == "HOLD" and base in ("", "HOLD") and not stepped_down(r)):
+            continue
+        as_hold = dict(r, action="HOLD")
+        g = sc.grade_verdict(as_hold)
+        if g.get("final") and g["grade"] in ("GOOD", "BAD") and sc.learnable(as_hold, g):
+            out.append((r, g))
+    out.sort(key=lambda x: str(x[0].get("date")))
+    return out
+
+
+def learn_hold_guards(rows, today, current):
+    """Hold calls that keep missing a warning. Among Holds, a condition (a
+    weak input, a stressed market, a volatile stock) becomes a lesson when the
+    stocks held under it went on to lose to the index by a wide margin on
+    average, on separate stock-weeks, more often missing a warning than a
+    gain, worse than Holds made elsewhere, and still in the later half of the
+    record. Twelve conditions are tried at once, so the bar is set for that
+    many tries. Missed gains are counted and reported but never acted on."""
+    active = {g["id"] for g in current or [] if isinstance(g, dict)}
+    graded = _hold_graded(rows, today)
+    ev, pvals, cand = {"holds": len(graded)}, {}, {}
+    for hid in HOLD_CANDIDATES:
+        sub = [x for x in graded if hold_condition(hid, x[0].get("components"), x[0].get("regime"), x[0].get("vol"))]
+        st = _cluster_stats(sub)
+        if st["clusters"] < HOLD_MIN_CLUSTERS or st["t"] is None:
+            continue
+        sub_ids = {id(x[0]) for x in sub}
+        rest = _cluster_stats([x for x in graded if id(x[0]) not in sub_ids])
+        warn = sum(1 for _r, g in sub if g.get("kind") == "missed warning")
+        gain = sum(1 for _r, g in sub if g.get("kind") == "missed gain")
+        late = [g["excess"] for _r, g in sub[len(sub) // 2:] if g.get("excess") is not None]
+        ev[hid] = {"clusters": st["clusters"], "avg_excess": round(st["mean"], 2), "t": round(st["t"], 2),
+                   "missed_warning": warn, "missed_gain": gain}
+        pvals[hid] = _norm_cdf(st["t"])
+        if (st["mean"] <= HOLD_MEAN and (st["t"] <= HOLD_T or hid in active) and warn > gain and warn >= 4
+                and (rest["mean"] is None or st["mean"] < rest["mean"])
+                and len(late) >= 4 and sum(late) / len(late) < 0):
+            cand[hid] = {"id": hid, "n": st["clusters"], "avg": round(st["mean"], 2)}
+    keep = fdr_pass(pvals, q=HOLD_FDR_Q) | {h for h in cand if h in active and ev[h]["t"] <= HOLD_T_KEEP}
+    out = sorted((cand[h] for h in cand if h in keep), key=lambda g: g["avg"])[:4]
+    return {"proposal": out, "status": "adopt" if (pvals or active) else "insufficient", "evidence": ev}
+
+
+def learn_rank(rows, today, current):
+    """Is the system's own ordering working? When, week after week, stronger
+    calls have done worse than weaker ones, the top call is not earning its
+    place: Buy is stepped to Accumulate until the ordering recovers."""
+    from predictions import scorecard as sc
+    try:
+        since = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=RANK_WINDOW_DAYS)).strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        since = None
+    rk = sc.ranking(rows, 30, since=since)
+    ev = {"days": rk["days"], "weeks": rk["weeks"], "ic": rk["ic"], "t": rk["t"]}
+    if rk["weeks"] < RANK_MIN_WEEKS or rk["t"] is None or rk["ic"] is None:
+        return {"proposal": None, "status": "adopt" if current else "insufficient", "evidence": ev}
+    bar = RANK_T_KEEP if current else RANK_T
+    on = rk["ic"] <= (0.0 if current else RANK_IC) and rk["t"] <= bar
+    if not on:
+        return {"proposal": None, "status": "adopt", "evidence": ev}
+    # The date is refreshed every few days only, so an unchanged caution does
+    # not create a new parameter version each cycle.
+    date = today
+    if isinstance(current, dict) and isinstance(current.get("date"), str) and 0 <= _age_days(current["date"], today) < 3:
+        date = current["date"][:10]
+    return {"proposal": {"date": date, "ic": rk["ic"], "weeks": rk["weeks"]},
+            "status": "adopt", "evidence": ev}
 
 
 def learn_session(market_rows, bench, today):
@@ -1396,6 +1627,20 @@ def learn_exits(grid, current=None):
               and st_te["sharpe"] >= b_te["sharpe"] + 0.01
               and st_te["mean_pct"] >= b_te["mean_pct"] - 0.2
               and st_te["stop_rate"] <= EXIT_MAX_STOP_RATE + 0.05)
+        # Capital checks on the held-out year. A wider stop is only accepted
+        # when the loss it is expected to cost (how often it is hit times how
+        # far away it sits) does not rise, and the target is still reached
+        # about as often as before — a target nobody reaches is decoration.
+        if st_te is not None:
+            cost_new = st_te["stop_rate"] * a
+            cost_old = b_te["stop_rate"] * EX_PRIOR[bk]["a"]
+            tgt_floor = min(EXIT_MIN_TARGET_RATE, b_te["target_rate"]) - 0.01
+            info["risk"] = {"stop_cost": round(cost_new, 3), "baseline_stop_cost": round(cost_old, 3),
+                            "target_rate": st_te["target_rate"], "target_floor": round(tgt_floor, 4)}
+            if a > EX_PRIOR[bk]["a"] and cost_new > cost_old + 1e-9:
+                ok = False
+            if st_te["target_rate"] < tgt_floor:
+                ok = False
         info["validated"] = bool(ok) if key != base_key else None
         if ok:
             proposal[bk] = {"a": a, "b": b}
@@ -1885,10 +2130,23 @@ def run_learners(active, verdict_rows, stb_rows, news_rows, market_rows,
         for gid in sorted(before_ids - after_ids):
             changes.append("Guard retired: %s no longer loses reliably." % gid)
 
+    # Replay as a starting belief for the lessons below.
+    _rp_prior = {"leads": [], "contexts": [], "evidence": {}}
+    try:
+        if replay_rows:
+            _rp_prior = replay_priors(replay_rows, today)
+    except Exception:
+        pass
+    report["replay_prior"] = {
+        "status": "adopt" if (_rp_prior["leads"] or _rp_prior["contexts"]) else (
+            "hold" if _rp_prior["evidence"] else "insufficient"),
+        "evidence": {"leads": _rp_prior["leads"], "contexts": _rp_prior["contexts"],
+                     "tested": _rp_prior["evidence"]}}
+
     # 6b. Lessons from the graded record: an input that keeps leading bad
     #     bullish calls.
     try:
-        res = learn_lead_guards(vr, today, new.get("lead_guards") or [])
+        res = learn_lead_guards(vr, today, new.get("lead_guards") or [], prior=_rp_prior["leads"])
         report["lessons"] = {"status": res["status"], "evidence": res["evidence"]}
         if res["status"] == "adopt":
             before_c = {g["component"] for g in new.get("lead_guards") or []}
@@ -1904,7 +2162,7 @@ def run_learners(active, verdict_rows, stb_rows, news_rows, market_rows,
 
     # 6b'. Where the mistakes concentrate: a regime or a volatility bucket.
     try:
-        res = learn_context_guards(vr, today, new.get("ctx_guards") or [])
+        res = learn_context_guards(vr, today, new.get("ctx_guards") or [], prior=_rp_prior["contexts"])
         report["contexts"] = {"status": res["status"], "evidence": res["evidence"]}
         if res["status"] == "adopt":
             before_x = {g["id"] for g in new.get("ctx_guards") or []}
@@ -1917,6 +2175,38 @@ def run_learners(active, verdict_rows, stb_rows, news_rows, market_rows,
                 changes.append("Lesson retired: bullish calls made in %s no longer grade bad." % _ctx_words(c))
     except Exception:
         report["contexts"] = {"status": "insufficient", "evidence": {}}
+
+    # 6d. Hold calls that keep missing a warning.
+    try:
+        res = learn_hold_guards(vr, today, new.get("hold_guards") or [])
+        report["holds"] = {"status": res["status"], "evidence": res["evidence"]}
+        if res["status"] == "adopt":
+            before_h = {g["id"] for g in new.get("hold_guards") or []}
+            new["hold_guards"] = sanitize({"hold_guards": res["proposal"]})["hold_guards"]
+            after_h = {g["id"] for g in new["hold_guards"]}
+            for c in sorted(after_h - before_h):
+                changes.append("New lesson: Hold calls with %s have gone on to lose to the index by a "
+                               "wide margin; they are stepped to Reduce." % c)
+            for c in sorted(before_h - after_h):
+                changes.append("Lesson retired: Hold calls with %s no longer miss a warning." % c)
+    except Exception:
+        report["holds"] = {"status": "insufficient", "evidence": {}}
+
+    # 6e. The ordering test: have stronger calls been beating weaker ones?
+    try:
+        res = learn_rank(vr, today, new.get("rank_caution"))
+        report["ranking"] = {"status": res["status"], "evidence": res["evidence"]}
+        if res["status"] == "adopt":
+            before_r = new.get("rank_caution")
+            new["rank_caution"] = sanitize({"rank_caution": res["proposal"]})["rank_caution"]
+            if new["rank_caution"] and not before_r:
+                changes.append("Ranking caution on: over %d weeks stronger calls have done worse than "
+                               "weaker ones (rank correlation %+.2f); Buy is stepped to Accumulate." % (
+                                   new["rank_caution"]["weeks"], new["rank_caution"]["ic"]))
+            elif before_r and not new["rank_caution"]:
+                changes.append("Ranking caution off: stronger calls are no longer doing worse than weaker ones.")
+    except Exception:
+        report["ranking"] = {"status": "insufficient", "evidence": {}}
 
     # 6c. Daily Summary breadth → market stance caution.
     try:
@@ -2271,7 +2561,8 @@ def state_report():
                    "status_text": _STATUS_TEXT.get((rep.get(name) or {}).get("status", "insufficient")),
                    "evidence": (rep.get(name) or {}).get("evidence")}
             for name in ("weights", "calibration", "threshold", "timing_promotion",
-                         "ticker_memory", "guards", "lessons", "contexts", "session", "news", "market", "stb",
+                         "ticker_memory", "guards", "lessons", "contexts", "holds", "ranking", "replay_prior",
+                         "session", "news", "market", "stb",
                          "signal_trust", "exits", "meta", "regime_weights", "challenger")}
         ch = (params.get("meta") or {}).get("challenger")
         out["challenger"] = ({"since": ch.get("since"), "promoted": ch.get("promoted"),

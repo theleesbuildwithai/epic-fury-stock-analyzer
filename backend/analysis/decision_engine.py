@@ -450,6 +450,10 @@ def _learned_view(learned):
                        if isinstance(g, dict) and isinstance(g.get("id"), str)]
                       if isinstance(L.get("ctx_guards"), list) else [],
         "breadth_caution": L.get("breadth_caution") if isinstance(L.get("breadth_caution"), dict) else None,
+        "hold_guards": [g.get("id") for g in (L.get("hold_guards") or [])
+                        if isinstance(g, dict) and isinstance(g.get("id"), str)][:4]
+                       if isinstance(L.get("hold_guards"), list) else [],
+        "rank_caution": L.get("rank_caution") if isinstance(L.get("rank_caution"), dict) else None,
         "blend": L.get("news_blend") if isinstance(L.get("news_blend"), dict) else None,
         "geo_scores": L.get("geo_scores") if isinstance(L.get("geo_scores"), dict) else None,
         "event_gain": _clamp(gain if gain is not None else 1.0, 0.5, 1.5),
@@ -697,6 +701,60 @@ def make_decision(info=None, signal=None, forecast=None, news_sentiment=None,
                     f"Lesson from the record: bullish calls made in {_words} have graded bad more "
                     f"often than good — stepped down to {action}")
                 learned_notes.append(f"context {_cid}")
+                break
+
+    # 6d. Ranking caution — on the system's own record, stronger calls have
+    #     lately done worse than weaker ones, so the top call is not earning
+    #     its place: BUY is stepped to ACCUMULATE. Expires after ten days
+    #     unless the learning cycle renews it. Still one learned step in all.
+    _rc = LV["rank_caution"]
+    if action == "BUY" and _rc and not any(
+            n.startswith(("guard ", "lesson ", "context ")) for n in learned_notes):
+        try:
+            from datetime import datetime as _dt_rc
+            _age_rc = (_dt_rc.utcnow().date() - _dt_rc.strptime(str(_rc.get("date"))[:10], "%Y-%m-%d").date()).days
+            _ic_rc = _num(_rc.get("ic"))
+            if 0 <= _age_rc <= 10 and _ic_rc is not None and _ic_rc < 0:
+                action = "ACCUMULATE"
+                guards.append(
+                    "Ranking caution: on the record, stronger calls have lately done worse than "
+                    "weaker ones — stepped down to ACCUMULATE")
+                learned_notes.append("ranking caution")
+        except (TypeError, ValueError):
+            pass
+
+    # 6e. Hold lessons — a Hold the evidence itself produced (not a bullish
+    #     read cut back by a guard) is stepped to REDUCE when Holds made under
+    #     the same condition have gone on to lose to the index by a wide
+    #     margin. Never applied to a withheld or unrated verdict.
+    _ed_h = _num(earnings_days)
+    if (action == "HOLD" and base_action == "HOLD" and LV["hold_guards"] and not earnings_blackout
+            and not (_ed_h is not None and 0 <= _ed_h <= 7)):
+        for _hid in LV["hold_guards"]:
+            _hit = False
+            if _hid == "regime:RISK_OFF":
+                _hit = regime == "RISK_OFF"
+            elif _hid == "vol:high":
+                _hv = _num(annual_vol_pct)
+                _hit = _hv is not None and _hv >= 35.0
+            elif "<=" in _hid:
+                _hc, _, _hcut = _hid.partition("<=")
+                _hval, _hcut = _num(_comp_now.get(_hc)), _num(_hcut)
+                _hit = _hval is not None and _hcut is not None and _hval <= _hcut
+            if _hit:
+                action = "REDUCE"
+                if _hid == "regime:RISK_OFF":
+                    _hw = "made in a stressed market"
+                elif _hid == "vol:high":
+                    _hw = "on stocks this volatile"
+                else:
+                    _hw = "with a weak " + {"technical": "technical", "forecast": "price-forecast", "news": "news",
+                                            "macro_geo": "macro", "fundamental": "fundamental"}.get(
+                        _hid.partition("<=")[0], "input") + " read"
+                guards.append(
+                    f"Lesson from the record: Hold calls {_hw} have gone on to lose to the index by a "
+                    f"wide margin — stepped to REDUCE")
+                learned_notes.append(f"hold-lesson {_hid}")
                 break
 
     # 7. Repeat-miss memory — a name the system has kept getting wrong in the

@@ -6110,7 +6110,9 @@ def _sweep_verdict_ledger(max_fetch: int = 5) -> int:
     fetched = 0
     try:
         _att = _sweep_attempts
-        for t in sorted(pending_matured_tickers(), key=lambda x: (_att.get(x, 0), x)):
+        # Stable sort on attempts only: the list arrives with maturing
+        # outcomes ahead of path back-fill, and that order must survive.
+        for t in sorted(pending_matured_tickers(), key=lambda x: _att.get(x, 0)):
             if fetched >= max_fetch:
                 break
             fetched += 1

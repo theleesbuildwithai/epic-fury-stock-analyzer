@@ -57,6 +57,16 @@ RULES = {
               "good unless the stock ran far ahead without it."),
     "news": "News: a clearly positive or negative read is good when the stock then moved that way over three days.",
     "tape": "Tape: a clearly positive or negative market read is good when the index then moved that way over three days.",
+    "path": ("A call is judged on how the result was reached, not only where it ended. A bullish "
+             "call that finished ahead but first fell past the stop the system itself would have "
+             "set is graded neutral, not good; the same holds for a bearish call that first ran up."),
+    "mistake_types": ("Every bad call is typed: bad data (the recorded entry price was unreliable), "
+                      "shock (one outsized session did the damage), timing (the call was right "
+                      "first, then gave it back) or thesis (the read was simply wrong). A win that "
+                      "came from one outsized session is a windfall. Shocks, windfalls and bad-data "
+                      "rows are kept on the record but teach no lesson."),
+    "ranking": ("Ranking: on every day with enough calls, stronger calls should have beaten weaker "
+                "ones. The rank correlation between the call and the result is tracked by week."),
     "daily": ("Daily Summary: each session's breadth is logged, and the index's next one and three "
               "days are recorded for sessions that looked the same."),
 }
@@ -147,9 +157,192 @@ def grade_verdict(row):
                 g, kind = "GOOD", "nothing was missed"
         else:
             return dict(PENDING)
-        return _g(g, kind, ex, raw, h, b, final)
+        out = _g(g, kind, ex, raw, h, b, final)
+        if final:
+            _path_adjust(out, row, action)
+        return out
     except Exception:
         return dict(PENDING)
+
+
+def stop_pct(vol=None):
+    """The stop distance (percent) the level engine sets for a stock this
+    volatile, at the baseline multiples. Used only to judge a path."""
+    try:
+        from analysis.exit_levels import compute_levels
+        v = _num(vol)
+        if v is None or not (5.0 <= v <= 200.0):
+            v = _DEFAULT_VOL
+        lv = compute_levels(100.0, volatility_60d_pct=v)
+        sp = _num((lv or {}).get("stop_pct"))
+        if sp is not None and 3.0 <= sp <= 40.0:
+            return sp
+    except Exception:
+        pass
+    return 12.0
+
+
+def _path_adjust(g, row, action):
+    """A good result reached through a drawdown past the stop is not a clean
+    win: the position would have been stopped out on the way. Only ever makes
+    a grade stricter (GOOD → NEUTRAL)."""
+    mae, mfe = _num(row.get("mae_30")), _num(row.get("mfe_30"))
+    if mae is None and mfe is None:
+        return
+    g["path"] = {"worst_drawdown": round(mae, 2) if mae is not None else None,
+                 "best_runup": round(mfe, 2) if mfe is not None else None}
+    if g["grade"] != "GOOD":
+        return
+    sp = stop_pct(row.get("vol"))
+    if action in BULL and mae is not None and mae <= -sp:
+        g["grade"], g["kind"] = "NEUTRAL", "ahead in the end, after a drawdown past the stop"
+        g["rough_path"] = True
+    elif action in BEAR and mfe is not None and mfe >= sp:
+        g["grade"], g["kind"] = "NEUTRAL", "right in the end, after a run-up past the stop distance"
+        g["rough_path"] = True
+
+
+SHOCK_SIGMAS = 4.0        # a single session this many daily sigmas wide …
+SHOCK_SHARE = 0.6         # … that makes up this share of the whole result
+DATA_GAP = 10.0           # recorded entry this far (%) from the series' close
+TYPE_LABEL = {"data": "Bad data", "shock": "Shock", "timing": "Timing", "thesis": "Wrong thesis",
+              "windfall": "Windfall"}
+NOT_LEARNABLE = ("data", "shock", "windfall")
+
+
+def mistake_type(row, grade):
+    """What kind of result a final GOOD / BAD grade was: "data", "shock",
+    "timing", "thesis" for a bad call; "data" or "windfall" for a good one;
+    None when it is an ordinary good call, ungraded, or there is no path."""
+    try:
+        if not isinstance(grade, dict) or not grade.get("final") or grade.get("grade") not in ("GOOD", "BAD"):
+            return None
+        eg = _num(row.get("entry_gap"))
+        if eg is not None and abs(eg) >= DATA_GAP:
+            return "data"
+        action = str(row.get("action") or "").upper()
+        raw = _num(row.get("outcome_30"))
+        gap, jump = _num(row.get("gap_30")), _num(row.get("jump_30"))
+        v = _num(row.get("vol"))
+        if v is None or not (5.0 <= v <= 200.0):
+            v = _DEFAULT_VOL
+        sigma = v / math.sqrt(252.0)
+        down = (gap is not None and raw is not None and raw < 0 and gap <= -SHOCK_SIGMAS * sigma
+                and abs(gap) >= SHOCK_SHARE * abs(raw))
+        up = (jump is not None and raw is not None and raw > 0 and jump >= SHOCK_SIGMAS * sigma
+              and jump >= SHOCK_SHARE * raw)
+        bad = grade["grade"] == "BAD"
+        kind = grade.get("kind")
+        # Which way the stock moved against (bad) or for (good) the call.
+        if action in BULL:
+            fell = bad
+        elif action in BEAR:
+            fell = not bad
+        elif action == "HOLD":
+            if not bad:
+                return None
+            fell = kind == "missed warning"
+        else:
+            return None
+        if (fell and down) or (not fell and up):
+            return "shock" if bad else "windfall"
+        if not bad:
+            return None
+        if gap is None and jump is None and row.get("mae_30") is None:
+            return None                      # no path measured: not typed
+        b = _num(grade.get("band")) or band(30, row.get("vol"))
+        mae, mfe = _num(row.get("mae_30")), _num(row.get("mfe_30"))
+        if action in BULL and mfe is not None and mfe >= max(b, 0.5 * stop_pct(row.get("vol"))):
+            return "timing"
+        if action in BEAR and mae is not None and mae <= -max(b, 0.5 * stop_pct(row.get("vol"))):
+            return "timing"
+        return "thesis"
+    except Exception:
+        return None
+
+
+def learnable(row, grade):
+    """False for results that carry no lesson about the read itself."""
+    return mistake_type(row, grade) not in NOT_LEARNABLE
+
+
+_RANK = {"AVOID": 0, "SELL": 0, "REDUCE": 0, "HOLD": 1, "ACCUMULATE": 2, "BUY": 3}
+RANK_MIN_DAY = 6          # calls on one day before that day's ranking is scored
+
+
+def _spearman(xs, ys):
+    def ranks(v):
+        order = sorted(range(len(v)), key=lambda i: v[i])
+        out, i = [0.0] * len(v), 0
+        while i < len(order):
+            j = i
+            while j + 1 < len(order) and v[order[j + 1]] == v[order[i]]:
+                j += 1
+            for k in range(i, j + 1):
+                out[order[k]] = (i + j) / 2.0 + 1.0
+            i = j + 1
+        return out
+    n = len(xs)
+    if n < 3:
+        return None
+    rx, ry = ranks(xs), ranks(ys)
+    mx, my = sum(rx) / n, sum(ry) / n
+    sx = sum((a - mx) ** 2 for a in rx)
+    sy = sum((b - my) ** 2 for b in ry)
+    if sx <= 0 or sy <= 0:
+        return None
+    return sum((a - mx) * (b - my) for a, b in zip(rx, ry)) / math.sqrt(sx * sy)
+
+
+def ranking(rows, horizon=30, since=None):
+    """Did stronger calls beat weaker ones? For every day with at least
+    RANK_MIN_DAY scored calls of at least two different strengths, the rank
+    correlation between the call (Reduce < Hold < Accumulate < Buy) and the
+    result net of the index. Days are averaged within a week (results over 30
+    days overlap), and the weekly figures give the mean and its t-statistic.
+    One call per stock per day. Never raises."""
+    out = {"days": 0, "weeks": 0, "ic": None, "t": None, "tiers": {}, "horizon": horizon}
+    try:
+        by_day, seen, tiers = {}, set(), {}
+        for r in rows or []:
+            if not isinstance(r, dict):
+                continue
+            day, act = str(r.get("date") or "")[:10], str(r.get("action") or "").upper()
+            if len(day) != 10 or act not in _RANK or (since and day < since):
+                continue
+            # Within one day the index return is the same for every stock, so
+            # the ranking is identical on raw and on index-relative results.
+            ex = _num(r.get("ex_%d" % horizon))
+            if ex is None:
+                ex = _num(r.get("outcome_%d" % horizon))
+            if ex is None or (r.get("ticker"), day) in seen:
+                continue
+            seen.add((r.get("ticker"), day))
+            by_day.setdefault(day, []).append((_RANK[act], ex))
+            tiers.setdefault(act, []).append(ex)
+        weekly = {}
+        for day, items in by_day.items():
+            if len(items) < RANK_MIN_DAY or len({a for a, _ in items}) < 2:
+                continue
+            ic = _spearman([a for a, _ in items], [e for _, e in items])
+            if ic is None:
+                continue
+            out["days"] += 1
+            weekly.setdefault(_week(day), []).append(ic)
+        vals = [sum(v) / len(v) for v in weekly.values()]
+        out["weeks"] = len(vals)
+        if vals:
+            m = sum(vals) / len(vals)
+            out["ic"] = round(m, 4)
+            if len(vals) >= 3:
+                var = sum((v - m) ** 2 for v in vals) / (len(vals) - 1)
+                if var > 0:
+                    out["t"] = round(m / math.sqrt(var / len(vals)), 2)
+        out["tiers"] = {a: {"calls": len(v), "avg_excess": round(sum(v) / len(v), 2)}
+                        for a, v in sorted(tiers.items(), key=lambda kv: -_RANK[kv[0]])}
+    except Exception:
+        pass
+    return out
 
 
 def grade_pick(row):
@@ -415,6 +608,8 @@ def concentration(graded, min_calls=5):
 
 _CORRECTION_KINDS = (("guard ", "Learned guard"), ("lesson ", "Lesson: leading input"),
                      ("context ", "Lesson: market or volatility"),
+                     ("hold-lesson ", "Lesson: hold warning"),
+                     ("ranking caution", "Ranking caution"),
                      ("repeat-miss memory", "Repeat-miss memory"))
 
 
@@ -454,6 +649,31 @@ def _largest(graded, limit=5):
     rows = [(r, g) for r, g in graded if g["grade"] == "BAD" and g.get("final") and g.get("excess") is not None]
     rows.sort(key=lambda x: -abs(x[1]["excess"]))
     return [_brief(r, g, attribute(r, g)) for r, g in rows[:limit]]
+
+
+def mistake_types(graded):
+    """Counts of each kind of bad call, and of windfall wins."""
+    out = {k: 0 for k in ("thesis", "timing", "shock", "data", "windfall", "untyped")}
+    for r, g in graded or []:
+        if not g.get("final") or g.get("grade") not in ("GOOD", "BAD"):
+            continue
+        t = mistake_type(r, g)
+        if t:
+            out[t] += 1
+        elif g["grade"] == "BAD":
+            out["untyped"] += 1
+    return out
+
+
+def hold_misses(graded):
+    """Hold calls: how many missed a gain, how many missed a warning."""
+    holds = [(r, g) for r, g in graded or []
+             if str(r.get("action") or "").upper() == "HOLD" and g.get("final") and g["grade"] in ("GOOD", "BAD")]
+    gain = [g["excess"] for _r, g in holds if g.get("kind") == "missed gain" and g.get("excess") is not None]
+    warn = [g["excess"] for _r, g in holds if g.get("kind") == "missed warning" and g.get("excess") is not None]
+    return {"holds": len(holds), "missed_gain": len(gain), "missed_warning": len(warn),
+            "avg_missed_gain": round(sum(gain) / len(gain), 2) if gain else None,
+            "avg_missed_warning": round(sum(warn) / len(warn), 2) if warn else None}
 
 
 def breadth_bucket(adv_pct):
@@ -543,6 +763,10 @@ def build(verdict_rows=None, stb_rows=None, news_rows=None, market_rows=None,
         page["where_mistakes_concentrate"] = concentration(vg)
         page["largest_misses"] = _largest(vg)
         page["corrections_audit"] = corrections_audit(only(verdict_rows))
+        page["mistake_types"] = mistake_types(vg)
+        page["hold_misses"] = hold_misses(vg)
+        page["ranking"] = ranking(only(verdict_rows))
+        page["rough_paths"] = sum(1 for _r, g in vg if g.get("rough_path"))
         out["analyze"] = page
     except Exception:
         out["analyze"] = {"record": tally([])}

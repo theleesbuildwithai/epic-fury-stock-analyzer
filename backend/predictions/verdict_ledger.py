@@ -49,7 +49,13 @@ _VERDICT_COLS = (
     ("meta_prob", "REAL"), ("source", "TEXT"),
     # Which learned corrections changed this verdict (so each correction can
     # itself be audited against what the stock then did).
-    ("applied", "TEXT"))
+    ("applied", "TEXT"),
+    # The path between the verdict and its 30-day result: worst drawdown and
+    # best run-up from the entry, the worst and best single session, and how
+    # far the recorded entry price sat from the series' own close that day.
+    # A result is judged on how it was reached, not only where it ended.
+    ("mae_30", "REAL"), ("mfe_30", "REAL"), ("gap_30", "REAL"), ("jump_30", "REAL"),
+    ("entry_gap", "REAL"), ("path_done", "INTEGER"))
 _STB_COLS = (
     ("exit_result", "TEXT"), ("exit_days", "INTEGER"), ("exit_return", "REAL"),
     ("mfe", "REAL"), ("mae", "REAL"), ("vol", "REAL"))
@@ -788,12 +794,100 @@ def score_pending(ticker, chart_data, as_of=None):
                                     ticker, close_on_or_after,
                                     first_date, close_on_or_before)
             updated += _score_stb_exits(conn, ticker, bars, cutoff)
+            # The path is measured in the same pass. It is reported as a
+            # change only when nothing else was (a back-fill), so the caller
+            # still backs the database up and the row count stays "outcomes".
+            try:
+                _paths = _score_paths(conn, ticker, series, bars)
+                if updated == 0:
+                    updated += _paths
+            except Exception:
+                pass
     finally:
         try:
             conn.close()
         except Exception:
             pass
     return updated
+
+
+# The sweep fetches six months of history; a path older than this cannot be
+# measured from it, so it is not asked for.
+PATH_BACKFILL_DAYS = 150
+
+
+def _score_paths(conn, ticker, series, bars):
+    """Path statistics for this ticker's verdicts whose 30-day result is in
+    and whose path has not been measured. A row the given history does not
+    reach is left for a history that does (the back-fill list only asks for
+    recent rows, so that wait is bounded); a row the history covers but that
+    still cannot be measured is marked done so it is never asked for again."""
+    rows = conn.execute(
+        "SELECT id, date, price FROM verdict_ledger WHERE ticker = ? "
+        "AND outcome_30 IS NOT NULL AND path_done IS NULL", (str(ticker).upper(),)).fetchall()
+    done = 0
+    for rid, vdate, vprice in rows:
+        stats = path_stats(vdate, vprice, series, bars)
+        if stats is None:
+            try:
+                end_iso = (datetime.strptime(str(vdate)[:10], "%Y-%m-%d")
+                           + timedelta(days=30)).strftime("%Y-%m-%d")
+                covered = bool(series) and series[0][0] <= str(vdate)[:10] and series[-1][0] >= end_iso
+            except (TypeError, ValueError):
+                covered = True                      # an unreadable date can never be measured
+            if not covered:
+                continue
+            conn.execute("UPDATE verdict_ledger SET path_done = 0 WHERE id = ?", (rid,))
+        else:
+            conn.execute(
+                "UPDATE verdict_ledger SET mae_30 = ?, mfe_30 = ?, gap_30 = ?, jump_30 = ?, "
+                "entry_gap = ?, path_done = 1 WHERE id = ?",
+                (stats["mae"], stats["mfe"], stats["gap"], stats["jump"], stats["entry_gap"], rid))
+        done += 1
+    return done
+
+
+def path_stats(vdate, vprice, series, bars, horizon=30):
+    """Worst drawdown, best run-up, worst and best single session (all in
+    percent) between a verdict and its `horizon`-day result, plus the gap
+    between the recorded entry price and the series' close on the verdict
+    date. series: sorted [(date, close)]; bars: sorted [(date, high, low,
+    close)]. None when the history does not cover the window. Never raises."""
+    try:
+        base = datetime.strptime(str(vdate)[:10], "%Y-%m-%d")
+        vp = _num(vprice)
+        if vp is None or vp < _MIN_PRICE or not series or series[0][0] > str(vdate)[:10]:
+            return None
+        day = str(vdate)[:10]
+        ref = None
+        for d, c in series:
+            if d > day:
+                break
+            ref = c
+        if ref is None:
+            return None
+        entry_gap = round((vp / ref - 1.0) * 100.0, 3)
+        # Same re-basing rule as the outcome itself: after a split the path is
+        # measured inside the series.
+        entry = vp if 0.8 <= ref / vp <= 1.25 else ref
+        end_iso = (base + timedelta(days=horizon)).strftime("%Y-%m-%d")
+        end = next((d for d, _c in series if d >= end_iso), None)
+        if end is None:
+            return None
+        window = [b for b in bars if day < b[0] <= end]
+        if not window:
+            return None
+        mae = min(b[2] for b in window) / entry - 1.0
+        mfe = max(b[1] for b in window) / entry - 1.0
+        prev, gap, jump = ref, 0.0, 0.0
+        for _d, _h, _l, c in window:
+            r = c / prev - 1.0
+            gap, jump = min(gap, r), max(jump, r)
+            prev = c
+        return {"mae": round(min(mae, 0.0) * 100.0, 3), "mfe": round(max(mfe, 0.0) * 100.0, 3),
+                "gap": round(gap * 100.0, 3), "jump": round(jump * 100.0, 3), "entry_gap": entry_gap}
+    except Exception:
+        return None
 
 
 def pending_matured_tickers(as_of=None):
@@ -825,6 +919,16 @@ def pending_matured_tickers(as_of=None):
                     f"SELECT DISTINCT ticker FROM {table} WHERE {where}",
                     tuple(_cut(h) for h in horizons)):
                 found.add(t)
+        # Verdicts already scored but whose path was never measured (rows from
+        # before path grading): one fetch per ticker, once.
+        late = set()
+        try:
+            for (t,) in conn.execute(
+                    "SELECT DISTINCT ticker FROM verdict_ledger WHERE outcome_30 IS NOT NULL "
+                    "AND path_done IS NULL AND date >= ?", (_cut(PATH_BACKFILL_DAYS),)):
+                late.add(t)
+        except Exception:
+            pass
         try:
             for (t,) in conn.execute(
                     "SELECT DISTINCT ticker FROM stb_pick_ledger WHERE exit_result IS NULL "
@@ -833,7 +937,9 @@ def pending_matured_tickers(as_of=None):
                 found.add(t)
         except Exception:
             pass
-        return sorted(found)
+        # Outcomes first; path back-fill only after them, so it can never
+        # crowd a maturing result out of the capped fetch budget.
+        return sorted(found) + sorted(late - found)
     except Exception:
         return []
     finally:

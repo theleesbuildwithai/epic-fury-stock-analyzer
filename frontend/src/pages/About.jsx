@@ -20,7 +20,7 @@ const SHIPPED_FACTS = [
   ['2', 'independent price sources'],
   ['6', 'quote fallback layers'],
   ['7d', 'earnings blackout window'],
-  ['19', 'test suites gate every deploy'],
+  ['20', 'test suites gate every deploy'],
   ['1', 'verdict per page — never two'],
 ]
 
