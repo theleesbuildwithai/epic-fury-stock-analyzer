@@ -325,6 +325,30 @@ def classify_headlines(headlines):
     return detections
 
 
+def tag_headline(title):
+    """What kind of market event one headline is, and how that kind of event
+    has moved the market before. Returns None when it matches no known event
+    class or conflict theater, else:
+      {kind: "event" | "theater", key, label, tier, effect}
+    `effect` is one sentence on the historical market reaction. Never raises."""
+    try:
+        if not isinstance(title, str) or len(title) < 10:
+            return None
+        t = title.lower()
+        for cls, meta in EVENT_CLASSES.items():
+            if any(kw in t for kw in meta["keywords"]):
+                return {"kind": "event", "key": cls, "label": meta["label"], "tier": meta["tier"],
+                        "effect": meta["note"]}
+        for theater in CONFLICT_THEATERS:
+            if any(term in t for term in theater["terms"]):
+                return {"kind": "theater", "key": theater["key"], "label": theater["name"],
+                        "tier": theater["tier"], "effect": theater["read"],
+                        "escalating": any(e in t for e in _ESCALATION_TERMS)}
+    except Exception:
+        return None
+    return None
+
+
 def assess_conflict_theaters(headlines):
     """Which theaters are on today's tape, and is any escalating?
 
@@ -362,8 +386,12 @@ def assess_conflict_theaters(headlines):
     return active
 
 
-def get_event_read(headlines):
+def get_event_read(headlines, ended=(), paused=()):
     """One bounded market read over the whole event tape.
+
+    `ended` / `paused` are event keys the tracker says are over or on hold:
+    an ended event no longer counts at all, and a paused theater is not read
+    as escalating.
 
     Returns:
       {ok, events[], theaters[], systemic_alert, market_adjustment, notes[]}
@@ -375,8 +403,16 @@ def get_event_read(headlines):
     neutral = {"ok": True, "events": [], "theaters": [], "systemic_alert": False,
                "market_adjustment": 0.0, "notes": []}
     try:
-        events = classify_headlines(headlines)
-        theaters = assess_conflict_theaters(headlines)
+        ended = set(ended) if isinstance(ended, (set, frozenset, list, tuple)) else set()
+        paused = set(paused) if isinstance(paused, (set, frozenset, list, tuple)) else set()
+        events = [e for e in classify_headlines(headlines) if e["class"] not in ended]
+        theaters = [t for t in assess_conflict_theaters(headlines) if t["key"] not in ended]
+        for t in theaters:
+            t["status"] = "PAUSED" if t["key"] in paused else "ACTIVE"
+            if t["key"] in paused:
+                t["escalating"] = False
+        for e in events:
+            e["status"] = "PAUSED" if e["class"] in paused else "ACTIVE"
 
         adjustment = 0.0
         notes = []

@@ -255,9 +255,23 @@ function SectorTone({ news }) {
 // ─── Macro watch ──────────────────────────────────────────────────────────────
 // Macro repriced the whole book at once. These get their own panel because a
 // single-stock headline is an opinion and a macro headline is a discount rate.
+function ageLabel(h) {
+  if (!isNum(h) || h < 0) return ''
+  if (h < 1) return 'under 1h'
+  if (h < 24) return `${Math.round(h)}h`
+  return `${Math.floor(h / 24)}d ${Math.round(h % 24)}h`
+}
+
+function statusText(s) {
+  if (s === 'ENDED') return 'text-emerald-400'
+  if (s === 'ACTIVE') return 'text-rose-400'
+  return 'text-neutral-400'
+}
+
 function MacroWatch({ news }) {
   const events = (Array.isArray(news?.macro_events) ? news.macro_events : []).slice(0, 8)
-  if (!events.length) return null
+  const tracked = (Array.isArray(news?.tracked_events) ? news.tracked_events : []).slice(0, 6)
+  if (!events.length && !tracked.length) return null
   const scores = events.map(e => e?.weighted_sentiment).filter(isNum)
   const avg = scores.length ? scores.reduce((s, v) => s + v, 0) / scores.length : null
 
@@ -268,7 +282,7 @@ function MacroWatch({ news }) {
           <h2 className="text-lg font-bold text-white">Macro Watch</h2>
           <p className="text-xs text-neutral-500 mt-0.5">
             Rates, inflation, policy, trade. A single-stock headline is an opinion; a macro headline reprices
-            every position you hold at once.
+            every position you hold at once. Only headlines published in the last 48 hours count.
           </p>
         </div>
         <div className="text-right shrink-0">
@@ -278,6 +292,42 @@ function MacroWatch({ news }) {
           <div className="text-[9px] font-bold uppercase tracking-widest text-neutral-500">Macro tone</div>
         </div>
       </div>
+      {tracked.length > 0 && (
+        <div className="px-4 py-3 border-b border-neutral-800/60">
+          <div className="text-[9px] font-bold uppercase tracking-widest text-neutral-500 mb-2">
+            Events being followed
+          </div>
+          <div className="space-y-2">
+            {tracked.map((t, i) => (
+              <div key={t?.key || i} className="flex items-start gap-3">
+                <span className={`text-[9px] font-bold uppercase tracking-widest w-14 shrink-0 mt-0.5 ${statusText(t?.status)}`}>
+                  {t?.status === 'ENDED' ? 'Ended' : t?.status === 'PAUSED' ? 'Paused' : 'Active'}
+                </span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[12px] text-neutral-200">
+                    {t?.label || '—'}
+                    <span className="text-neutral-600"> · {t?.tier === 'SYSTEMIC' ? 'market-wide' : t?.tier === 'REGIONAL' ? 'regional' : 'contained'}
+                      {isNum(t?.days_tracked) ? ` · followed ${t.days_tracked}d` : ''}</span>
+                  </div>
+                  {typeof t?.historical_effect === 'string' && t.historical_effect && (
+                    <div className="text-[11px] text-neutral-500 leading-snug mt-0.5">{t.historical_effect}</div>
+                  )}
+                  {t?.measured_effect && isNum(t.measured_effect.avg_next_day) && (
+                    <div className="text-[11px] text-neutral-400 mt-0.5">
+                      On our record: index {t.measured_effect.avg_next_day > 0 ? '+' : ''}{t.measured_effect.avg_next_day.toFixed(2)}% the next day
+                      {isNum(t.measured_effect.avg_three_day) ? `, ${t.measured_effect.avg_three_day > 0 ? '+' : ''}${t.measured_effect.avg_three_day.toFixed(2)}% over three days` : ''}
+                      {` (${t.measured_effect.days} days)`}
+                    </div>
+                  )}
+                  {t?.status !== 'ACTIVE' && typeof t?.status_headline === 'string' && t.status_headline && (
+                    <div className="text-[11px] text-neutral-600 truncate mt-0.5">{t.status_headline}</div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       <div>
         {events.map((e, i) => (
           <a
@@ -289,7 +339,9 @@ function MacroWatch({ news }) {
           >
             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${sentBar(e?.weighted_sentiment)}`} />
             <span className="flex-1 min-w-0 text-[12px] text-neutral-200 truncate">{e?.title || '—'}</span>
-            <span className="text-[10px] text-neutral-600 shrink-0">{e?.source || ''}</span>
+            <span className="text-[10px] text-neutral-600 shrink-0">
+              {e?.source || ''}{ageLabel(e?.age_hours) ? ` · ${ageLabel(e.age_hours)}` : ''}
+            </span>
             <span className={`text-[10px] font-mono font-bold w-12 text-right shrink-0 ${sentText(e?.weighted_sentiment)}`}>
               {isNum(e?.weighted_sentiment) ? (e.weighted_sentiment > 0 ? '+' : '') + e.weighted_sentiment.toFixed(2) : '—'}
             </span>

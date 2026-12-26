@@ -313,6 +313,96 @@ def _score_headline(title):
     return round((bull_score - bear_score) / total, 2)
 
 
+# CNN retired its RSS feeds: rss.cnn.com still answers, but with frozen
+# archives (items from 2018-2023, many with no date at all). The live, dated
+# source is CNN's own news sitemap, which lists what it published in the last
+# two days with an exact publication time.
+_CNN_NEWS_SITEMAP = "https://www.cnn.com/sitemap/news.xml"
+_CNN_SECTIONS = ("business", "economy", "investing", "markets", "tech", "politics", "world", "europe",
+                 "middleeast", "asia", "china", "india", "americas", "africa", "australia", "uk",
+                 "energy", "media", "us")
+_CNN_MAX_ITEMS = 60
+
+
+def _fetch_cnn_news(timeout=10):
+    """CNN headlines from its news sitemap: [{title, link, pub_date}], newest
+    first, market-relevant sections only. pub_date is RFC 2822 so the shared
+    age parser reads it. Returns [] on any failure. Never raises."""
+    try:
+        from email.utils import format_datetime
+        from datetime import timezone
+        req = urllib.request.Request(_CNN_NEWS_SITEMAP, headers={
+            "User-Agent": "Mozilla/5.0 (compatible; SentinelQuantBot/2.0)"})
+        resp = urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context())
+        root = ET.fromstring(resp.read().decode("utf-8", errors="replace"))
+        sm = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+        nn = "{http://www.google.com/schemas/sitemap-news/0.9}"
+        items = []
+        for url in root.iter(sm + "url"):
+            link = (url.findtext(sm + "loc") or "").strip()
+            news = url.find(nn + "news")
+            if news is None or not link.startswith("https://www.cnn.com/"):
+                continue
+            title = (news.findtext(nn + "title") or "").strip()
+            stamp = (news.findtext(nn + "publication_date") or "").strip()
+            if not title or not stamp:
+                continue
+            m = re.match(r"https://www\.cnn\.com/\d{4}/\d{2}/\d{2}/([a-z0-9-]+)/", link)
+            if not m or m.group(1) not in _CNN_SECTIONS:
+                continue
+            try:
+                dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            items.append((dt, {"title": title, "link": link, "pub_date": format_datetime(dt)}))
+        items.sort(key=lambda x: x[0], reverse=True)
+        return [it for _dt, it in items[:_CNN_MAX_ITEMS]]
+    except Exception as e:
+        logger.warning(f"CNN news fetch failed: {e}")
+        return []
+
+
+_MONTHS = {m: i + 1 for i, m in enumerate(
+    ("january", "february", "march", "april", "may", "june", "july", "august", "september",
+     "october", "november", "december"))}
+_TITLE_DATE = re.compile(r"\b(%s)\.? (\d{1,2}),? (20\d{2})\b" % "|".join(_MONTHS), re.I)
+_LINK_DATE = re.compile(r"/(20\d{2})/(\d{1,2})/(\d{1,2})/")
+_EMBEDDED_MAX_DAYS = 4      # a date written into the headline or its link older than this
+
+
+def _embedded_date_age_days(title, link, now=None):
+    """Age in days of a date written into the headline ("June 13, 2024 …") or
+    its link (/2024/06/13/), whichever is older. None when there is none. A
+    live-blog or archive page can carry a fresh feed stamp while being about
+    a day long past; the date it names for itself is the one that counts."""
+    found = []
+    try:
+        now = now or datetime.utcnow()
+        for mo, d, y in _TITLE_DATE.findall(title or ""):
+            found.append(datetime(int(y), _MONTHS[mo.lower()], int(d)))
+        for y, mo, d in _LINK_DATE.findall(link or ""):
+            found.append(datetime(int(y), int(mo), int(d)))
+    except (ValueError, TypeError, KeyError):
+        pass
+    if not found:
+        return None
+    return (now - min(found)).total_seconds() / 86400.0
+
+
+def _is_current(h, now=None):
+    """The one rule for what counts as today's tape: a headline with a known
+    publication time inside the cutoff, that does not name an older date for
+    itself. A headline with no readable date is not current — an undated item
+    is as likely to be a years-old archive page as breaking news."""
+    age = h.get("age_hours")
+    if age is None or age >= _UNKNOWN_AGE or age >= _STALE_CUTOFF_HOURS or age < -6:
+        return False
+    emb = _embedded_date_age_days(h.get("title"), h.get("link"), now)
+    return emb is None or emb <= _EMBEDDED_MAX_DAYS
+
+
 def _get_headline_age_hours(pub_date_str):
     """Parse pub_date and return hours since publication. Returns 999 if unparseable."""
     if not pub_date_str:
@@ -338,11 +428,11 @@ def _recency_weight(hours_old):
     """
     Weight multiplier based on how recent the headline is.
     < 1h: 2.0x, < 6h: 1.5x, < 24h: 1.0x, < 36h: 0.5x, < 48h: 0.25x, else 0.
-    Unknown age (unparseable pubDate) counts at half weight — the feed item
-    is live so it is probably recent, but we refuse to give it full trust.
+    Unknown age (no readable publication date) counts for nothing: an
+    undated item is as likely to be an old archive page as today's news.
     """
     if hours_old >= _UNKNOWN_AGE:
-        return 0.5
+        return 0.0
     if hours_old < 1:
         return 2.0
     if hours_old < 6:
@@ -389,10 +479,46 @@ def _learned_source_trust(source):
         return 1.0
 
 
+_TIER_ORDER = {"SYSTEMIC": 0, "REGIONAL": 1, "CONTAINED": 2}
+_MACRO_MAX = 15
+
+
+def _organize_macro_events(headlines, tracker=None):
+    """Today's macro events, organised: each one tagged with the kind of event
+    it is, whether that event is still going on, and how that kind of event
+    has moved the market before — the widest in reach first and the newest
+    first within a tier. Headlines about an event the tape says is over are
+    scrapped, except the ones reporting that it ended."""
+    out = []
+    try:
+        from analysis.event_taxonomy import tag_headline
+        from analysis.event_tracker import headline_signal
+    except Exception:
+        tag_headline = headline_signal = lambda *_a: None         # noqa: E731
+    tracker = tracker if isinstance(tracker, dict) else {}
+    for h in headlines:
+        if not h.get("is_macro"):
+            continue
+        tag = tag_headline(h.get("title"))
+        sig = headline_signal(h.get("title"), (tag or {}).get("kind"))
+        item = dict(h)
+        if tag:
+            tr = tracker.get(tag["key"]) or {}
+            tag = dict(tag, status=tr.get("status") or "ACTIVE", signal=sig)
+            if tag["status"] == "ENDED" and sig != "ended":
+                continue                         # the event is over: old news about it is scrapped
+        item["event"] = tag
+        out.append(item)
+    out.sort(key=lambda x: (_TIER_ORDER.get((x.get("event") or {}).get("tier"), 3),
+                            x.get("age_hours", _UNKNOWN_AGE)))
+    return out[:_MACRO_MAX]
+
+
 def get_market_news():
     """
-    Fetch latest market news from Yahoo Finance, CNN (7 feeds), CNBC,
-    and Bloomberg RSS feeds.
+    Fetch latest market news from CNN (its dated news sitemap), CNBC and
+    Bloomberg. Only headlines with a known publication time inside the
+    cutoff are kept.
     Returns headlines with weighted sentiment scores and recency.
     """
     cache_key = "market_news"
@@ -402,36 +528,15 @@ def get_market_news():
 
     all_headlines = []
 
-    # Yahoo Finance RSS
-    yahoo_feeds = [
-        "https://finance.yahoo.com/news/rssindex",
-        "https://finance.yahoo.com/rss/topstories",
-    ]
-    for feed_url in yahoo_feeds:
-        items = _fetch_rss(feed_url)
-        for item in items[:15]:
-            item["source"] = "Yahoo Finance"
-            all_headlines.append(item)
+    # Yahoo Finance retired its news RSS (both endpoints now answer 404), so
+    # they are no longer called: a dead request is still a request against
+    # Yahoo's rate budget. Yahoo remains the price and per-stock news source.
 
-    # CNN RSS — 7 feeds covering markets, world, politics, regions.
-    # NOTE: rss.cnn.com (Google FeedProxy) no longer serves a valid TLS cert, so
-    # https handshakes fail. The plain-http endpoints still return live items and
-    # are safe here (public headlines only). money_latest.rss was dropped — it is
-    # effectively dead (returns a single stale item).
-    cnn_feeds = [
-        "http://rss.cnn.com/rss/money_markets.rss",
-        "http://rss.cnn.com/rss/edition_world.rss",
-        "http://rss.cnn.com/rss/cnn_allpolitics.rss",
-        "http://rss.cnn.com/rss/cnn_topstories.rss",
-        "http://rss.cnn.com/rss/edition_meast.rss",
-        "http://rss.cnn.com/rss/edition_asia.rss",
-        "http://rss.cnn.com/rss/edition_europe.rss",
-    ]
-    for feed_url in cnn_feeds:
-        items = _fetch_rss(feed_url)
-        for item in items[:10]:
-            item["source"] = "CNN"
-            all_headlines.append(item)
+    # CNN — its live, dated news sitemap (one request). The old rss.cnn.com
+    # feeds are frozen archives and are no longer read.
+    for item in _fetch_cnn_news():
+        item["source"] = "CNN"
+        all_headlines.append(item)
 
     # CNBC RSS
     cnbc_feeds = [
@@ -472,13 +577,13 @@ def get_market_news():
         h["weighted_sentiment"] = round(
             h["sentiment"] * h["recency_weight"] * _learned_source_trust(h.get("source")), 3)
 
-    # STALE CUTOFF — the market trades the present. Headlines with a known
-    # age past the cutoff are dropped entirely; unknown-age items survive
-    # (live feed items are probably recent) but at reduced weight above.
-    all_headlines = [
-        h for h in all_headlines
-        if h["age_hours"] >= _UNKNOWN_AGE or h["age_hours"] < _STALE_CUTOFF_HOURS
-    ]
+    # STALE CUTOFF — the market trades the present. Only headlines with a
+    # known publication time inside the cutoff survive. Undated items, and
+    # items that name an older date for themselves, are dropped entirely: an
+    # ongoing war keeps producing fresh headlines; one that is over does not.
+    _fetched_n = len(all_headlines)
+    all_headlines = [h for h in all_headlines if _is_current(h)]
+    _dropped_n = _fetched_n - len(all_headlines)
 
     # Deduplicate by title similarity
     seen_titles = set()
@@ -512,11 +617,30 @@ def get_market_news():
     # Sector-specific sentiment
     sector_sentiment = _calculate_sector_sentiment(unique)
 
+    # Event tracker: follow each ongoing event from day to day and retire it
+    # when the tape says it is over. Fail-safe: an empty tracker changes nothing.
+    _tracker, _tracked, _ended_keys = {}, [], []
+    try:
+        from analysis import event_tracker as _et
+        _tracker = _et.refresh(unique)
+        try:
+            from predictions.verdict_ledger import ledger_rows as _lr_et
+            _mrows = _lr_et("market", limit=600)
+        except Exception:
+            _mrows = []
+        _tracked = _et.view(_tracker, market_rows=_mrows)
+        _ended_keys = sorted(_et.inactive_keys(_tracker))
+    except Exception as _ete:
+        logger.warning(f"event tracker skipped: {_ete}")
+
     result = {
         "headlines": unique[:50],  # Return more headlines for analysis
         "market_sentiment": _calculate_market_sentiment(unique),
         "sector_sentiment": sector_sentiment,
-        "macro_events": [h for h in unique if h["is_macro"]][:15],
+        "macro_events": _organize_macro_events(unique, _tracker),
+        "tracked_events": _tracked,
+        "ended_events": _ended_keys,
+        "dropped_stale": _dropped_n,
         "fetched_at": datetime.now().isoformat(),
         "sources": list(set(h["source"] for h in unique)),
         "total_fetched": len(unique),
@@ -732,15 +856,30 @@ def assess_geopolitical_risk():
         "withdrawal of troops", "stand down", "end of hostilities",
     ]
 
+    # Conflicts the tape says are over no longer count as live risk.
+    _over = set(news.get("ended_events") or [])
+    try:
+        from analysis.event_taxonomy import tag_headline as _tag_h
+    except Exception:
+        _tag_h = lambda _t: None                 # noqa: E731
+    try:
+        from analysis.event_tracker import headline_signal as _sig_h
+    except Exception:
+        _sig_h = lambda *_a: None                # noqa: E731
+
     for h in headlines:
         title_lower = h["title"].lower()
         recency = h.get("recency_weight", 1.0)
+        if _over:
+            _tg = _tag_h(h["title"])
+            if _tg and _tg["key"] in _over and _sig_h(h["title"], _tg.get("kind")) != "ended":
+                continue                         # old news about a finished conflict
 
         # GEO AGE GATE — military/tension risk is only as real as the latest
         # tape. A known age past the geo window means the event is already
         # priced; do not let old war headlines keep risk elevated for days.
         age = h.get("age_hours", _UNKNOWN_AGE)
-        if age < _UNKNOWN_AGE and age >= _GEO_MAX_AGE_HOURS:
+        if age is None or age >= _GEO_MAX_AGE_HOURS:      # undated counts as old
             continue
 
         # Check for ceasefire/peace FIRST (takes priority)
@@ -1274,7 +1413,13 @@ def get_event_intelligence():
         from analysis.event_taxonomy import get_event_read
         news = get_market_news()
         headlines = news.get("headlines", []) if isinstance(news, dict) else []
-        result = get_event_read(headlines)
+        _ended = set(news.get("ended_events") or []) if isinstance(news, dict) else set()
+        _paused = set()
+        for _t in (news.get("tracked_events") or []) if isinstance(news, dict) else []:
+            if isinstance(_t, dict) and _t.get("status") == "PAUSED":
+                _paused.add(_t.get("key"))
+        result = get_event_read(headlines, ended=_ended, paused=_paused)
+        result["tracked_events"] = (news.get("tracked_events") or []) if isinstance(news, dict) else []
         result["assessed_at"] = datetime.now().isoformat()
         result["headlines_scanned"] = len(headlines)
     except Exception as e:

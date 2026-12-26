@@ -162,7 +162,7 @@ check("4c <24h weight 1.0", _recency_weight(12) == 1.0)
 check("4d 24-36h decays to 0.5", _recency_weight(30) == 0.5)
 check("4e 36-48h decays to 0.25", _recency_weight(40) == 0.25)
 check("4f >=48h weight 0 (dead)", _recency_weight(60) == 0.0 and _recency_weight(200) == 0.0)
-check("4g unknown age half weight", _recency_weight(_UNKNOWN_AGE) == 0.5)
+check("4g undated headline carries no weight", _recency_weight(_UNKNOWN_AGE) == 0.0)
 check("4h constants sane", _GEO_MAX_AGE_HOURS < _STALE_CUTOFF_HOURS <= 72)
 
 # get_event_intelligence shape without network (monkeypatch the fetcher)
